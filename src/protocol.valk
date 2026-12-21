@@ -30,7 +30,7 @@ value HEADER_VERSION ("NATS/1.0")
 
     /// Appends `value` for `key`, preserving any existing values for `key`.
     + fn add(key: String, value: String) {
-        let list = this.entries.get(key) !? null
+        let list = this.entries.get(key) ! null
         if isset(list) {
             list.append(value)
         } else {
@@ -46,12 +46,12 @@ value HEADER_VERSION ("NATS/1.0")
     /// Returns the first value for `key`, or null when absent.
     + fn get(key: String) ?String {
         let list = this.entries.get(key) ! return null
-        return list.get(0) !? null
+        return list.get(0) ! null
     }
 
     /// Returns all values for `key`, or an empty array when absent.
     + fn values(key: String) Array[String] {
-        return this.entries.get(key) !? Array[String]{}
+        return this.entries.get(key) ! Array[String]{}
     }
 
     /// Returns whether `key` has at least one value.
@@ -336,7 +336,7 @@ fn parse_headers_bytes(raw: local &[u8]) ParsedHeaders !Error {
                 while vs < line_end && (raw[vs] == ' ' || raw[vs] == '\t') : vs++
                 let key = raw.view(ks, ke - ks).to_string()
                 let val = raw.view(vs, line_end - vs).to_string()
-                let existing = result.all_headers.get(key) !? null
+                let existing = result.all_headers.get(key) ! null
                 if isset(existing) {
                     existing.append(val)
                 } else {

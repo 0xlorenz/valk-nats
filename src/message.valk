@@ -20,18 +20,18 @@
 
     /// Returns the first header value for `name`, or null when absent.
     + fn header(name: String) ?String {
-        let single = this.headers.get(name) !? null
+        let single = this.headers.get(name) ! null
         if isset(single) : return single
-        let multi = this.all_headers.get(name) !? null
-        if isset(multi) : return multi.get(0) !? null
+        let multi = this.all_headers.get(name) ! null
+        if isset(multi) : return multi.get(0) ! null
         return null
     }
 
     /// Returns all header values for `name` (in wire order), or an empty array when absent.
     + fn header_values(name: String) Array[String] {
-        let multi = this.all_headers.get(name) !? null
+        let multi = this.all_headers.get(name) ! null
         if isset(multi) : return multi
-        let single = this.headers.get(name) !? null
+        let single = this.headers.get(name) ! null
         if isset(single) : return .{ single }
         return Array[String]{}
     }
@@ -49,7 +49,7 @@
         if this.reply.length == 0 {
             throw .invalid_subject("Cannot respond to message on '%{this.subject}': no reply subject")
         }
-        let client = this.client ?! throw .closed("Message is not associated with an active client")
+        let client = this.client ?? throw .closed("Message is not associated with an active client")
         client.publish_bytes(this.reply, payload, "", headers) !>
     }
 
@@ -58,7 +58,7 @@
         if this.reply.length == 0 {
             throw .invalid_subject("Cannot respond to message on '%{this.subject}': no reply subject")
         }
-        let client = this.client ?! throw .closed("Message is not associated with an active client")
+        let client = this.client ?? throw .closed("Message is not associated with an active client")
         client.publish_with_headers(this.reply, payload, headers) !>
     }
 }

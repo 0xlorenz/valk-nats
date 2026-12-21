@@ -86,16 +86,16 @@ test "Multi-value headers, whitespace preservation, and server headers check" {
     assert((hdrs.get("X-Tag") ?? "") == "alpha")
     assert(hdrs.values("X-Tag").length == 3)
     let map_view = hdrs.to_map()
-    assert((map_view.get("X-Tag") !? "") == "alpha")
+    assert((map_view.get("X-Tag") ! "") == "alpha")
 
     client.publish_with_headers("multi.hdr", "body", hdrs) ! { println(E.message) assert(false) return }
     let m1 = sub.next(2000) ! { println(E.message) assert(false) return }
     assert((m1.header("X-Tag") ?? "") == "alpha")
     let vals = m1.header_values("X-Tag")
     assert(vals.length == 3)
-    assert((vals.get(0) !? "") == "alpha")
-    assert((vals.get(1) !? "") == "beta")
-    assert((vals.get(2) !? "") == "gamma")
+    assert((vals.get(0) ! "") == "alpha")
+    assert((vals.get(1) ! "") == "beta")
+    assert((vals.get(2) ! "") == "gamma")
     // Trailing whitespace preserved!
     assert((m1.header("X-Trailing") ?? "") == "keep-trailing   ")
 

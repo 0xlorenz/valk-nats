@@ -292,7 +292,7 @@ test "Request and respond success, headers, and timeout" {
 fn serve_double(sub: nats.Subscription) {
     while true {
         let req = sub.next(2000) ! return
-        let n = req.payload.to_int() !? 0
+        let n = req.payload.to_int() ! 0
         let req_tag = req.header("X-Req")
         if isset(req_tag) {
             req.respond("" + (n * 2), .{ "X-Echo-Req" => req_tag }) _

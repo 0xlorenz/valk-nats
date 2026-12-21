@@ -435,15 +435,15 @@ class FakeServer {
                     this.deliver_to(client, sub, subject, reply, hdr_raw, payload)
                     delivered_count++
                 } else {
-                    let clist = queue_clients.get(sub.queue) !? <{
+                    let clist = queue_clients.get(sub.queue) ! {
                         let arr = Array[FakeClient]{}
                         queue_clients.set(sub.queue, arr)
-                        return arr
+                        <- arr
                     }
-                    let slist = queue_subs.get(sub.queue) !? <{
+                    let slist = queue_subs.get(sub.queue) ! {
                         let arr = Array[FakeSub]{}
                         queue_subs.set(sub.queue, arr)
-                        return arr
+                        <- arr
                     }
                     clist.append(client)
                     slist.append(sub)
@@ -455,7 +455,7 @@ class FakeServer {
         each queue_clients as clist, qname {
             let slist = queue_subs.get(qname) ! continue
             if clist.length == 0 : continue
-            let counter = this.queue_rr.get(qname) !? 0
+            let counter = this.queue_rr.get(qname) ! 0
             let idx = counter % clist.length
             this.queue_rr.set(qname, counter + 1)
             let target_client = clist.get(idx) ! continue

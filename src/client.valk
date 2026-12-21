@@ -630,7 +630,7 @@ class PongEntry {
         }
 
         this.draining = true
-        let done_ch = sync.Channel[bool].new(1) !? null
+        let done_ch = sync.Channel[bool].new(1) ! null
         this.drain_done = done_ch
         defer {
             this.draining = false
@@ -1007,7 +1007,7 @@ class PongEntry {
             }
             if cmd.equals_ignore_ascii_case("PONG") {
                 this.pings_out = 0
-                let entry = this.pongs.pop_front() !? null
+                let entry = this.pongs.pop_front() ! null
                 if isset(entry) {
                     let ch = entry.ch
                     if isset(ch) : ch.send(true) _
@@ -1233,7 +1233,7 @@ class PongEntry {
 
     fn dispatch_message(msg: Message) {
         if this.inbox_sid > 0 && msg.sid == this.inbox_sid {
-            let waiter = this.inbox_waiters.get(msg.subject) !? null
+            let waiter = this.inbox_waiters.get(msg.subject) ! null
             if isset(waiter) {
                 waiter.msgs.push_back(msg)
                 waiter.received++
@@ -1247,7 +1247,7 @@ class PongEntry {
             }
             return
         }
-        let sub = this.subs.get(msg.sid) !? null
+        let sub = this.subs.get(msg.sid) ! null
         if !isset(sub) : return
         let auto_unsub = sub.deliver(msg)
         if auto_unsub : this.subs.remove(msg.sid)
