@@ -135,3 +135,7 @@ See [docs/api.md](docs/api.md) (summary) and [docs/api-full.md](docs/api-full.md
 - `make lint` — lint `./src` with `--deny-warnings`
 - `make example` — run `example/main.valk` against a local NATS server
 - `make docs` — regenerate `docs/api.md` and `docs/api-full.md`
+
+## License
+
+[MIT](LICENSE).
