@@ -1,0 +1,724 @@
+use nats
+use valk.sync
+use valk.time
+
+class DiscoveryTracker {
+    count: uint (0)
+    reconnected: uint (0)
+}
+
+//
+// Core NATS new features tests
+//
+
+test "Client rtt, rtt_us, is_connected, request_with_headers, and request_many_with_headers" {
+    let srv = FakeServer.start()
+    defer srv.stop()
+    srv.enable_no_responders = true
+
+    let client = nats.Client.connect(srv.url()) ! { println(E.message) assert(false) return }
+    defer client.close()
+
+    assert(client.is_connected())
+    let ms = client.rtt(2000) ! { println(E.message) assert(false) return }
+    let us = client.rtt_us(2000) ! { println(E.message) assert(false) return }
+    assert(ms < 1000)
+    assert(us < 1_000_000)
+
+    // Multi-value request_with_headers
+    let svc = client.subscribe("hdr.echo") ! { assert(false) return }
+    client.flush() ! { assert(false) return }
+    let w = co serve_multi_hdr(svc)
+
+    let hdrs = nats.Headers.new()
+    hdrs.add("X-Tag", "a")
+    hdrs.add("X-Tag", "b")
+    let reply = client.request_with_headers("hdr.echo", "hello", hdrs, 2000) ! { println(E.message) assert(false) return }
+    assert(reply.payload == "ok:hello")
+    assert(reply.header_values("X-Echo").length == 2)
+    assert((reply.header_values("X-Echo").get(0) ! "") == "a")
+    assert((reply.header_values("X-Echo").get(1) ! "") == "b")
+    assert(!reply.is_no_responders())
+    assert(!reply.is_idle_heartbeat())
+    svc.unsubscribe() ! { assert(false) return }
+    await w
+
+    // Multi-value request_many_with_headers
+    let s1 = client.subscribe("scatter.hdr") ! { assert(false) return }
+    let s2 = client.subscribe("scatter.hdr") ! { assert(false) return }
+    client.flush() ! { assert(false) return }
+    let w1 = co serve_multi_hdr_once(s1, "r1")
+    let w2 = co serve_multi_hdr_once(s2, "r2")
+
+    let replies = client.request_many_with_headers("scatter.hdr", "go", hdrs, 2, 2000) ! { println(E.message) assert(false) return }
+    assert(replies.length == 2)
+    await w1
+    await w2
+
+    // Message status helpers
+    let m503 = nats.Message { subject: "x", status: "503" }
+    assert(m503.is_no_responders())
+    assert(!m503.is_idle_heartbeat())
+    let m100 = nats.Message { subject: "x", status: "100" }
+    assert(m100.is_idle_heartbeat())
+    assert(!m100.is_no_responders())
+
+    // Zero-copy &[u8] subject validation & matching via ByteBuffer
+    let bb = ByteBuffer.new(32)
+    bb.write("orders.us.created")
+    assert(nats.is_valid_subject(bb))
+    assert(nats.match_subject("orders.*.created", bb))
+    assert(!nats.match_subject("orders.eu.*", bb))
+
+    client.close()
+    assert(!client.is_connected())
+}
+
+fn serve_multi_hdr(sub: nats.Subscription) {
+    let req = sub.next(2000) ! return
+    let out = nats.Headers.new()
+    each req.header_values("X-Tag") as v : out.add("X-Echo", v)
+    req.respond_with_headers("ok:" + req.payload, out) _
+}
+
+fn serve_multi_hdr_once(sub: nats.Subscription, tag: String) {
+    let req = sub.next(2000) ! return
+    let out = nats.Headers.new()
+    each req.header_values("X-Tag") as v : out.add("X-Echo", v)
+    req.respond_with_headers(tag, out) _
+}
+
+test "Server discovery callback, servers/discovered_servers introspection, and dynamic INFO update" {
+    let s1 = FakeServer.start()
+    defer s1.stop()
+    let s2 = FakeServer.start()
+    defer s2.stop()
+    let s3 = FakeServer.start()
+    defer s3.stop()
+
+    // Initial INFO advertises s1 and s2
+    s1.connect_urls = .{ "127.0.0.1:" + s1.port, "127.0.0.1:" + s2.port }
+
+    let tracker = DiscoveryTracker {}
+    let client = nats.Client.connect_with(nats.Config {
+        host: "127.0.0.1"
+        port: s1.port.to(u32)
+        ping_interval_ms: 0
+        on_discovered_servers: fn(_c: nats.Client) {
+            tracker.count++
+        }
+    }) ! { println(E.message) assert(false) return }
+    defer client.close()
+
+    assert(tracker.count == 1)
+    assert(client.servers().length == 2)
+    assert(client.discovered_servers().length == 1)
+
+    // Dynamic async INFO adds s3
+    s1.connect_urls = .{ "127.0.0.1:" + s1.port, "127.0.0.1:" + s2.port, "127.0.0.1:" + s3.port }
+    s1.send_info_update()
+    time.sleep_ms(40)
+
+    assert(tracker.count == 2)
+    assert(client.servers().length == 3)
+    assert(client.discovered_servers().length == 2)
+}
+
+test "Reconnect pending publish buffering, batch buffering, subscribe while reconnecting, and backoff" {
+    let s1 = FakeServer.start()
+    defer s1.stop()
+    let s2 = FakeServer.start()
+    defer s2.stop()
+
+    let reconnected_ch = sync.Channel[bool].new(1) ! { assert(false) return }
+    let disconnected_ch = sync.Channel[bool].new(1) ! { assert(false) return }
+
+    // Connect initially to s1 with a single seed server, then we'll add s2 or drop s1 and keep s2 in pool
+    // Use dead server first in failover so client spends a brief moment reconnecting while we buffer publishes!
+    let dead = FakeServer.start()
+    let dead_url = dead.url()
+    dead.stop()
+
+    let client = nats.Client.connect_with(nats.Config {
+        servers: .{ s1.url(), dead_url, s2.url() }
+        randomize_servers: false
+        reconnect: true
+        max_reconnects: 10
+        reconnect_wait_ms: 60
+        reconnect_max_wait_ms: 240
+        reconnect_jitter_ms: 10
+        reconnect_buf_size: 4096
+        ping_interval_ms: 0
+        on_disconnect: fn(_c: nats.Client, _reason: String) {
+            disconnected_ch.send(true) _
+        }
+        on_reconnect: fn(_c: nats.Client) {
+            reconnected_ch.send(true) _
+        }
+    }) ! { println(E.message) assert(false) return }
+    defer client.close()
+
+    // Observer on s2 listens for buffered publishes that will flush right after reconnect
+    let obs = nats.Client.connect(s2.url()) ! { assert(false) return }
+    defer obs.close()
+    let obs_sub = obs.subscribe("buf.>") ! { assert(false) return }
+    obs.flush() ! { assert(false) return }
+
+    // Kill s1 -> client disconnects, hits dead_url, waits ~60-70ms before trying s2
+    s1.stop()
+    disconnected_ch.recv(2000) ! { println("Disconnect timed out") assert(false) return }
+    // Give read_loop a moment to enter reconnect_loop
+    time.sleep_ms(10)
+    assert(client.reconnecting)
+    assert(!client.is_connected())
+
+    // Publish + Batch + Subscribe while reconnecting!
+    client.publish("buf.one", "hello-buffered", "", .{ "X-Buf" => "yes" }) ! { println(E.message) assert(false) return }
+    let batch = nats.Batch.new(256)
+    batch.publish("buf.two", "batch-a") ! { assert(false) return }
+    batch.publish("buf.two", "batch-b") ! { assert(false) return }
+    client.send_batch(batch) ! { assert(false) return }
+    let new_sub = client.subscribe("buf.newsub") ! { println(E.message) assert(false) return }
+    assert(client.buffered() > 0)
+
+    // Exceeding reconnect_buf_size throws .protocol without losing already-buffered messages
+    let huge = ByteBuffer.new(5000)
+    let k: uint = 0
+    while k < 5000 {
+        huge.write_byte('x')
+        k++
+    }
+    let overflowed = false
+    client.publish_bytes("buf.big", huge) ! { overflowed = E is .protocol }
+    assert(overflowed)
+
+    // Wait for reconnect to s2 -> buffered messages flush and new_sub is active!
+    reconnected_ch.recv(3000) ! { println("Reconnect timed out") assert(false) return }
+    assert(client.is_connected())
+    assert(client.buffered() == 0)
+
+    let m1 = obs_sub.next(2000) ! { println(E.message) assert(false) return }
+    assert(m1.subject == "buf.one")
+    assert(m1.payload == "hello-buffered")
+    assert((m1.header("X-Buf") ?? "") == "yes")
+    let m2 = obs_sub.next(2000) ! { assert(false) return }
+    assert(m2.payload == "batch-a")
+    let m3 = obs_sub.next(2000) ! { assert(false) return }
+    assert(m3.payload == "batch-b")
+
+    // Verify subscription created while reconnecting now receives messages on s2
+    client.flush() ! { assert(false) return }
+    obs.publish("buf.newsub", "arrived") ! { assert(false) return }
+    assert((new_sub.next(2000) ! { assert(false) return }).payload == "arrived")
+}
+
+test "Reconnect with reconnect_buf_size=0 rejects publishes while reconnecting" {
+    let s1 = FakeServer.start()
+    defer s1.stop()
+    let dead = FakeServer.start()
+    let dead_url = dead.url()
+    dead.stop()
+
+    let disc = sync.Channel[bool].new(1) ! { assert(false) return }
+    let client = nats.Client.connect_with(nats.Config {
+        servers: .{ s1.url(), dead_url }
+        randomize_servers: false
+        reconnect: true
+        max_reconnects: 2
+        reconnect_wait_ms: 150
+        reconnect_jitter_ms: 0
+        reconnect_buf_size: 0
+        ping_interval_ms: 0
+        on_disconnect: fn(_c: nats.Client, _r: String) {
+            disc.send(true) _
+        }
+    }) ! { assert(false) return }
+    defer client.close()
+
+    s1.stop()
+    disc.recv(2000) ! { assert(false) return }
+    time.sleep_ms(10)
+    let failed = false
+    client.publish("foo.bar", "x") ! { failed = E is .connect || E is .closed }
+    assert(failed)
+}
+
+//
+// JetStream API tests
+//
+
+test "JetStream account_info, stream CRUD, pagination, purge, get_msg, and delete_msg" {
+    let srv = FakeServer.start()
+    defer srv.stop()
+    let fake_js = FakeJetStream.start(srv)
+    defer fake_js.stop()
+    fake_js.list_page_size = 2 // force multi-page pagination
+
+    let client = nats.Client.connect(srv.url()) ! { assert(false) return }
+    defer client.close()
+    let js = client.jetstream()
+
+    // Account info
+    let acct = js.account_info() ! { println(E.message) assert(false) return }
+    assert(acct.streams == 0)
+    assert(acct.limits.max_ack_pending == 1000)
+
+    // Create stream
+    let info = js.create_stream(nats.StreamConfig {
+        name: "ORDERS"
+        description: "Order events"
+        subjects: .{ "orders.*" }
+        storage: "memory"
+    }) ! { println(E.message) assert(false) return }
+    assert(info.config.name == "ORDERS")
+    assert(info.config.storage == "memory")
+    assert(info.state.messages == 0)
+
+    // Update stream
+    let updated = js.update_stream(nats.StreamConfig {
+        name: "ORDERS"
+        description: "Updated orders"
+        subjects: .{ "orders.>" }
+        storage: "memory"
+    }) ! { println(E.message) assert(false) return }
+    assert(updated.config.description == "Updated orders")
+
+    // Publish messages with headers & fetch stored messages
+    let h = nats.Headers.new()
+    h.set("X-Order", "o-1")
+    let ack1 = js.publish("orders.new", "order-1", nats.JsPublishOptions { headers: h }) ! { println(E.message) assert(false) return }
+    let ack2 = js.publish("orders.paid", "order-2") ! { println(E.message) assert(false) return }
+    let ack3 = js.publish("orders.new", "order-3") ! { println(E.message) assert(false) return }
+    assert(ack1.stream == "ORDERS" && ack1.seq == 1 && !ack1.duplicate)
+    assert(ack2.seq == 2)
+    assert(ack3.seq == 3)
+
+    let fetched1 = js.get_msg("ORDERS", 1) ! { println(E.message) assert(false) return }
+    assert(fetched1.subject == "orders.new")
+    assert(fetched1.seq == 1)
+    assert(fetched1.data == "order-1")
+    assert((fetched1.header("X-Order") ?? "") == "o-1")
+
+    let last_new = js.get_last_msg("ORDERS", "orders.new") ! { println(E.message) assert(false) return }
+    assert(last_new.seq == 3)
+    assert(last_new.data == "order-3")
+
+    // Delete single message
+    assert(js.delete_msg("ORDERS", 2) ! { assert(false) return })
+    let missing_msg = false
+    js.get_msg("ORDERS", 2) ! { missing_msg = E is .server }
+    assert(missing_msg)
+
+    // Purge with keep=1
+    let purged = js.purge_stream("ORDERS", "", 0, 1) ! { println(E.message) assert(false) return }
+    assert(purged == 1)
+    let st_after = js.stream_info("ORDERS") ! { assert(false) return }
+    assert(st_after.state.messages == 1)
+
+    // Create 2 more streams -> 3 total, page_size=2 exercises pagination!
+    let _ = js.create_stream(nats.StreamConfig { name: "EVENTS", subjects: .{ "events.*" } }) ! { assert(false) return }
+    let _ = js.create_stream(nats.StreamConfig { name: "AUDIT", subjects: .{ "audit.*" } }) ! { assert(false) return }
+
+    let all_streams = js.list_streams() ! { println(E.message) assert(false) return }
+    assert(all_streams.length == 3)
+    let all_names = js.list_stream_names() ! { println(E.message) assert(false) return }
+    assert(all_names.length == 3)
+
+    let filtered_names = js.list_stream_names("events.login") ! { println(E.message) assert(false) return }
+    assert(filtered_names.length == 1)
+    assert((filtered_names.get(0) ! "") == "EVENTS")
+
+    // Delete stream and verify 404 + last_api_error
+    assert(js.delete_stream("AUDIT") ! { assert(false) return })
+    let not_found = false
+    js.stream_info("AUDIT") ! { not_found = E is .server }
+    assert(not_found)
+    let api_err = js.last_api_error
+    assert(isset(api_err) && api_err.code == 404 && api_err.err_code == 10059)
+
+    // Invalid stream name rejected client-side
+    let bad_name = false
+    js.stream_info("bad.name") ! { bad_name = E is .invalid_subject }
+    assert(bad_name)
+}
+
+test "JetStream publish deduplication and optimistic concurrency expectations" {
+    let srv = FakeServer.start()
+    defer srv.stop()
+    let fake_js = FakeJetStream.start(srv)
+    defer fake_js.stop()
+
+    let client = nats.Client.connect(srv.url()) ! { assert(false) return }
+    defer client.close()
+    let js = client.jetstream()
+
+    let _ = js.create_stream(nats.StreamConfig { name: "DEDUP", subjects: .{ "dedup.*" } }) ! { assert(false) return }
+
+    // First publish with msg_id + expect_last_seq=0
+    let a1 = js.publish("dedup.a", "v1", nats.JsPublishOptions {
+        msg_id: "id-100"
+        expect_stream: "DEDUP"
+        expect_last_seq: 0
+    }) ! { println(E.message) assert(false) return }
+    assert(a1.seq == 1 && !a1.duplicate)
+
+    // Duplicate publish with same msg_id returns duplicate: true and original seq
+    let a_dup = js.publish("dedup.a", "v1", nats.JsPublishOptions {
+        msg_id: "id-100"
+    }) ! { println(E.message) assert(false) return }
+    assert(a_dup.seq == 1 && a_dup.duplicate)
+
+    // Valid expect_last_msg_id & expect_last_subject_seq
+    let a2 = js.publish("dedup.a", "v2", nats.JsPublishOptions {
+        msg_id: "id-101"
+        expect_last_msg_id: "id-100"
+        expect_last_subject_seq: 1
+    }) ! { println(E.message) assert(false) return }
+    assert(a2.seq == 2)
+
+    // Wrong expect_stream fails
+    let wrong_stream = false
+    js.publish("dedup.a", "v3", nats.JsPublishOptions { expect_stream: "OTHER" }) ! {
+        wrong_stream = E is .server
+    }
+    assert(wrong_stream)
+
+    // Wrong expect_last_seq fails with err_code 10071
+    let wrong_seq = false
+    js.publish("dedup.a", "v3", nats.JsPublishOptions { expect_last_seq: 99 }) ! {
+        wrong_seq = E is .server
+    }
+    assert(wrong_seq)
+    let err = js.last_api_error
+    assert(isset(err) && err.err_code == 10071)
+
+    // Wrong expect_last_msg_id fails
+    let wrong_id = false
+    js.publish("dedup.a", "v3", nats.JsPublishOptions { expect_last_msg_id: "nope" }) ! {
+        wrong_id = E is .server
+    }
+    assert(wrong_id)
+}
+
+test "JetStream pull consumer, push consumer, ACKs (ack, ack_sync, nak, nak_with_delay, wpi, term), and domains" {
+    let srv = FakeServer.start()
+    defer srv.stop()
+    let fake_js = FakeJetStream.start(srv, "hub")
+    defer fake_js.stop()
+    fake_js.inject_pull_heartbeat = true
+    fake_js.inject_push_heartbeat = true
+
+    let client = nats.Client.connect(srv.url()) ! { assert(false) return }
+    defer client.close()
+    let js = client.jetstream(nats.JsOptions { domain: "hub", timeout_ms: 2000 })
+    assert(js.api_prefix == "$JS.hub.API")
+
+    let _ = js.create_stream(nats.StreamConfig { name: "JOBS", subjects: .{ "jobs.*" } }) ! { println(E.message) assert(false) return }
+    let _ = js.publish("jobs.run", "job-1") ! { assert(false) return }
+    let _ = js.publish("jobs.run", "job-2") ! { assert(false) return }
+    let _ = js.publish("jobs.run", "job-3") ! { assert(false) return }
+
+    // Create pull consumer and list consumers
+    let pull = js.create_pull_consumer("JOBS", nats.ConsumerConfig {
+        durable_name: "workers"
+        ack_policy: "explicit"
+    }) ! { println(E.message) assert(false) return }
+    defer pull.close()
+
+    let cinfo = js.consumer_info("JOBS", "workers") ! { assert(false) return }
+    assert(cinfo.name == "workers")
+    assert(cinfo.num_pending == 3)
+    assert((js.list_consumers("JOBS") ! { assert(false) return }).length == 1)
+
+    // Fetch batch of 2 (heartbeats skipped transparently!)
+    let batch = pull.fetch(2, 2000) ! { println(E.message) assert(false) return }
+    assert(batch.length == 2)
+    let jm1 = batch.get(0) ! { assert(false) return }
+    let jm2 = batch.get(1) ! { assert(false) return }
+    assert(jm1.subject == "jobs.run")
+    assert(jm1.payload == "job-1")
+    assert(jm2.payload == "job-2")
+
+    // Verify v2 domain ACK metadata parsing
+    let m1 = jm1.metadata() ! { println(E.message) assert(false) return }
+    assert(m1.domain == "hub")
+    assert(m1.stream == "JOBS")
+    assert(m1.consumer == "workers")
+    assert(m1.stream_seq == 1)
+    assert(m1.num_delivered == 1)
+
+    // ack_sync on jm1, nak_with_delay on jm2
+    jm1.ack_sync(2000) ! { println(E.message) assert(false) return }
+    jm2.in_progress() ! { println(E.message) assert(false) return }
+    jm2.nak_with_delay(250) ! { println(E.message) assert(false) return }
+    client.flush() ! { assert(false) return }
+    time.sleep_ms(30)
+
+    // Fetch next gets redelivered job-2 with num_delivered == 2, then job-3
+    let redeliv = pull.fetch_next(2000) ! { println(E.message) assert(false) return }
+    assert(redeliv.payload == "job-2")
+    assert((redeliv.metadata() ! { assert(false) return }).num_delivered == 2)
+    redeliv.term("poison message") ! { assert(false) return }
+
+    let jm3 = pull.fetch_next(2000) ! { assert(false) return }
+    assert(jm3.payload == "job-3")
+    jm3.ack() ! { assert(false) return }
+    client.flush() ! { assert(false) return }
+    time.sleep_ms(30)
+
+    // no_wait fetch when empty returns empty array immediately via 404 No Messages
+    let empty_batch = pull.fetch(5, 2000, true) ! { println(E.message) assert(false) return }
+    assert(empty_batch.length == 0)
+
+    // Verify consumer ack/nak/wpi/term counters on FakeJetStream
+    let fake_st = fake_js.streams.get("JOBS") ! { assert(false) return }
+    let fake_cons = fake_st.consumers.get("workers") ! { assert(false) return }
+    assert(fake_cons.ack_count == 2)
+    assert(fake_cons.nak_count == 1)
+    assert(fake_cons.last_nak_delay_ns == 250_000_000)
+    assert(fake_cons.wpi_count == 1)
+    assert(fake_cons.term_count == 1)
+    assert(fake_cons.last_term_reason == "poison message")
+
+    // Delete consumer -> subsequent pull fetch returns 409 .server error
+    assert(js.delete_consumer("JOBS", "workers") ! { assert(false) return })
+    let got_409 = false
+    pull.fetch(1, 2000) ! { got_409 = E is .server }
+    assert(got_409)
+
+    // Push consumer skips idle heartbeats and delivers existing + live messages
+    let push = js.push_subscribe("jobs.*", "push-worker") ! { println(E.message) assert(false) return }
+    let p1 = push.next(2000) ! { println(E.message) assert(false) return }
+    let p2 = push.next(2000) ! { println(E.message) assert(false) return }
+    let p3 = push.next(2000) ! { println(E.message) assert(false) return }
+    assert(p1.payload == "job-1")
+    assert(p2.payload == "job-2")
+    assert(p3.payload == "job-3")
+    let _ = js.publish("jobs.live", "job-4") ! { assert(false) return }
+    let p4 = push.next(2000) ! { println(E.message) assert(false) return }
+    assert(p4.subject == "jobs.live" && p4.payload == "job-4")
+    push.drain(2000) ! { assert(false) return }
+}
+
+test "JetStream ACK metadata parser edge cases (v1, v2, underscore domain, invalid)" {
+    // v1 9-token format
+    let v1 = nats.parse_js_metadata("$JS.ACK.ORDERS.C1.2.42.17.1700000000000000000.5") ! { println(E.message) assert(false) return }
+    assert(v1.domain == "")
+    assert(v1.stream == "ORDERS")
+    assert(v1.consumer == "C1")
+    assert(v1.num_delivered == 2)
+    assert(v1.stream_seq == 42)
+    assert(v1.consumer_seq == 17)
+    assert(v1.timestamp_ns == 1700000000000000000)
+    assert(v1.num_pending == 5)
+
+    // v2 12-token format with '_' empty domain
+    let v2 = nats.parse_js_metadata("$JS.ACK._.accHash.S1.C2.1.10.10.1700000000000000001.0.randtok") ! { println(E.message) assert(false) return }
+    assert(v2.domain == "")
+    assert(v2.stream == "S1")
+    assert(v2.consumer == "C2")
+    assert(v2.stream_seq == 10)
+
+    // Malformed ACK subjects fail with .protocol
+    let bad1 = false
+    nats.parse_js_metadata("not.an.ack") ! { bad1 = E is .protocol }
+    assert(bad1)
+    let bad2 = false
+    nats.parse_js_metadata("$JS.ACK.S.C.nan.1.1.1.0") ! { bad2 = E is .protocol }
+    assert(bad2)
+}
+
+//
+// JetStream Key-Value Store tests
+//
+
+test "JetStream KV validation, CRUD, create/update CAS, delete, purge, history, keys, and watch" {
+    // Validation
+    assert(nats.is_valid_kv_bucket("config_v1-prod"))
+    assert(!nats.is_valid_kv_bucket(""))
+    assert(!nats.is_valid_kv_bucket("bad.bucket"))
+    assert(!nats.is_valid_kv_bucket("bad bucket"))
+
+    assert(nats.is_valid_kv_key("app.db.host"))
+    assert(nats.is_valid_kv_key("user/42=active"))
+    assert(!nats.is_valid_kv_key("app.*"))
+    assert(nats.is_valid_kv_key("app.*", true))
+    assert(nats.is_valid_kv_key(">", true))
+    assert(!nats.is_valid_kv_key("app..bad"))
+    assert(!nats.is_valid_kv_key("app bad"))
+
+    let srv = FakeServer.start()
+    defer srv.stop()
+    let fake_js = FakeJetStream.start(srv)
+    defer fake_js.stop()
+
+    let client = nats.Client.connect(srv.url()) ! { assert(false) return }
+    defer client.close()
+    let js = client.jetstream()
+
+    // Create bucket with history=5
+    let kv = js.create_kv(nats.KvConfig {
+        bucket: "settings"
+        description: "App settings"
+        history: 5
+        ttl_ms: 60000
+        storage: "memory"
+    }) ! { println(E.message) assert(false) return }
+    assert(kv.bucket == "settings")
+    assert(kv.stream == "KV_settings")
+
+    // Re-open existing bucket via js.kv()
+    let kv2 = js.kv("settings") ! { println(E.message) assert(false) return }
+    assert(kv2.stream == "KV_settings")
+
+    // put & get
+    let rev1 = kv.put("db.host", "10.0.0.1") ! { println(E.message) assert(false) return }
+    assert(rev1 == 1)
+    let e1 = kv.get("db.host") ! { println(E.message) assert(false) return }
+    assert(e1.key == "db.host")
+    assert(e1.value == "10.0.0.1")
+    assert(e1.revision == 1)
+    assert(e1.operation == .put)
+    assert(e1.created_ns > 0)
+
+    // create fails on existing live key, succeeds on new key
+    let create_conflict = false
+    kv.create("db.host", "10.0.0.2") ! { create_conflict = E is .server }
+    assert(create_conflict)
+
+    let rev2 = kv.create("db.port", "5432") ! { println(E.message) assert(false) return }
+    assert(rev2 == 2)
+
+    // update CAS: fails with stale revision, succeeds with current revision
+    let stale_update = false
+    kv.update("db.host", "10.0.0.99", 999) ! { stale_update = E is .server }
+    assert(stale_update)
+
+    let rev3 = kv.update("db.host", "10.0.0.2", rev1) ! { println(E.message) assert(false) return }
+    assert(rev3 == 3)
+    assert((kv.get("db.host") ! { assert(false) return }).value == "10.0.0.2")
+    // get_revision fetches historical revision
+    let old_e1 = kv.get_revision("db.host", rev1) ! { println(E.message) assert(false) return }
+    assert(old_e1.value == "10.0.0.1")
+
+    // keys() returns active keys
+    let k_all = kv.keys() ! { println(E.message) assert(false) return }
+    assert(k_all.length == 2)
+
+    // delete appends DEL tombstone -> get throws not found, history preserves all 3 revisions, keys excludes deleted
+    kv.delete("db.host") ! { println(E.message) assert(false) return }
+    let after_del = false
+    kv.get("db.host") ! { after_del = E is .server }
+    assert(after_del)
+
+    let hist = kv.history("db.host") ! { println(E.message) assert(false) return }
+    assert(hist.length == 3)
+    assert((hist.get(0) ! { assert(false) return }).value == "10.0.0.1")
+    assert((hist.get(1) ! { assert(false) return }).value == "10.0.0.2")
+    assert((hist.get(2) ! { assert(false) return }).operation == .delete)
+
+    let k_after_del = kv.keys() ! { println(E.message) assert(false) return }
+    assert(k_after_del.length == 1)
+    assert((k_after_del.get(0) ! "") == "db.port")
+
+    // create() succeeds on a previously deleted key!
+    let rev5 = kv.create("db.host", "10.0.0.3") ! { println(E.message) assert(false) return }
+    assert(rev5 == 5)
+    assert((kv.get("db.host") ! { assert(false) return }).value == "10.0.0.3")
+
+    // purge rolls up all prior revisions to a single PURGE tombstone
+    kv.purge("db.host") ! { println(E.message) assert(false) return }
+    let purged_hist = kv.history("db.host") ! { println(E.message) assert(false) return }
+    assert(purged_hist.length == 1)
+    assert((purged_hist.get(0) ! { assert(false) return }).operation == .purge)
+
+    // watch: receives initial latest value + live updates (ignoring deletes when requested)
+    let watcher = kv.watch("app.*", false, true) ! { println(E.message) assert(false) return }
+    let _ = kv.put("app.mode", "fast") ! { assert(false) return }
+    kv.delete("app.mode") ! { assert(false) return }
+    let _ = kv.put("app.mode", "turbo") ! { assert(false) return }
+
+    let w1 = watcher.next(2000) ! { println(E.message) assert(false) return }
+    assert(w1.key == "app.mode" && w1.value == "fast" && w1.operation == .put)
+    // delete tombstone was skipped because ignore_deletes == true!
+    let w2 = watcher.next(2000) ! { println(E.message) assert(false) return }
+    assert(w2.key == "app.mode" && w2.value == "turbo" && w2.operation == .put)
+    watcher.stop() ! { assert(false) return }
+
+    // status & delete_kv
+    let st = kv.status() ! { println(E.message) assert(false) return }
+    assert(st.bucket == "settings")
+    assert(st.history == 5)
+    assert(st.ttl_ms == 60000)
+    assert(st.values > 0)
+
+    assert(js.delete_kv("settings") ! { assert(false) return })
+    let gone = false
+    js.kv("settings") ! { gone = E is .server }
+    assert(gone)
+}
+
+test "JetStream and KV additional edge cases (custom api_prefix, pull_subscribe, empty KV, watch modes, errors)" {
+    let srv = FakeServer.start()
+    defer srv.stop()
+    let fake_js = FakeJetStream.start(srv, "", "$MYJS.API")
+    defer fake_js.stop()
+
+    let client = nats.Client.connect(srv.url()) ! { assert(false) return }
+    defer client.close()
+    let js = client.jetstream(nats.JsOptions { api_prefix: "$MYJS.API." })
+    assert(js.api_prefix == "$MYJS.API")
+
+    let _ = js.create_stream(nats.StreamConfig { name: "EDGE", subjects: .{ "edge.*" } }) ! { println(E.message) assert(false) return }
+    let _ = js.create_consumer("EDGE", nats.ConsumerConfig { durable_name: "p1" }) ! { println(E.message) assert(false) return }
+
+    // Bind pull_subscribe to existing consumer; fetch_next times out cleanly on empty stream
+    let pull = js.pull_subscribe("EDGE", "p1") ! { assert(false) return }
+    let timed_out = false
+    pull.fetch_next(80) ! { timed_out = E is .timeout }
+    assert(timed_out)
+    pull.close()
+    let pull_closed = false
+    pull.fetch(1, 100) ! { pull_closed = E is .closed }
+    assert(pull_closed)
+
+    // create_pull_consumer rejects deliver_subject
+    let bad_pull = false
+    js.create_pull_consumer("EDGE", nats.ConsumerConfig { durable_name: "p2", deliver_subject: "x" }) ! {
+        bad_pull = E is .protocol
+    }
+    assert(bad_pull)
+
+    // KV edge cases: invalid bucket/key/history, empty keys/history, watch include_history & updates_only
+    let bad_bucket = false
+    js.create_kv(nats.KvConfig { bucket: "bad.bucket" }) ! { bad_bucket = E is .invalid_subject }
+    assert(bad_bucket)
+    let bad_hist = false
+    js.create_kv(nats.KvConfig { bucket: "ok_bucket", history: 100 }) ! { bad_hist = E is .protocol }
+    assert(bad_hist)
+
+    let kv = js.create_kv(nats.KvConfig { bucket: "cache", history: 5 }) ! { println(E.message) assert(false) return }
+    assert((kv.keys() ! { assert(false) return }).length == 0)
+    assert((kv.history("missing") ! { assert(false) return }).length == 0)
+
+    let _ = kv.put("k1", "v1") ! { assert(false) return }
+    let _ = kv.put("k1", "v2") ! { assert(false) return }
+
+    // watch with include_history: true delivers both v1 and v2
+    let w_hist = kv.watch("k1", true) ! { println(E.message) assert(false) return }
+    assert((w_hist.next(2000) ! { assert(false) return }).value == "v1")
+    assert((w_hist.next(2000) ! { assert(false) return }).value == "v2")
+    w_hist.stop() ! { assert(false) return }
+
+    // watch with updates_only: true skips existing v1/v2 and only delivers v3
+    let w_new = kv.watch("k1", false, false, true) ! { println(E.message) assert(false) return }
+    assert(!isset(w_new.try_next() ! { assert(false) return }))
+    let _ = kv.put("k1", "v3") ! { assert(false) return }
+    assert((w_new.next(2000) ! { assert(false) return }).value == "v3")
+    w_new.stop() ! { assert(false) return }
+
+    // Stopped watcher throws .closed
+    let w_closed = false
+    w_new.next(100) ! { w_closed = E is .closed }
+    assert(w_closed)
+}

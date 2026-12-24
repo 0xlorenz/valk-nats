@@ -1,0 +1,553 @@
+use valk.sync
+use valk.time
+
+value KV_STREAM_PREFIX ("KV_")
+value KV_SUBJECT_PREFIX ("$KV.")
+value KV_OP_HEADER ("KV-Operation")
+value KV_OP_DELETE ("DEL")
+value KV_OP_PURGE ("PURGE")
+value JS_ROLLUP_HEADER ("Nats-Rollup")
+value JS_ROLLUP_SUBJECT ("sub")
+
+/// Operation type recorded for a `KvEntry`.
++ enum KvOperation {
+    put
+    delete
+    purge
+}
+
+/// Configuration for creating a JetStream Key-Value bucket (`KV_<bucket>`).
++ class KvConfig {
+    /// Bucket name (`[a-zA-Z0-9_-]+`).
+    + bucket: String
+    /// Optional human-readable description.
+    + description: String ("")
+    /// Maximum size of a single value in bytes (`-1` = unlimited).
+    + max_value_size: int (-1)
+    /// Number of historical revisions kept per key (`1..=64`).
+    + history: uint (1)
+    /// Key time-to-live in milliseconds (`0` = no expiry).
+    + ttl_ms: uint (0)
+    /// Maximum total bucket size in bytes (`-1` = unlimited).
+    + max_bytes: int (-1)
+    /// Storage backend: `"file"` or `"memory"`.
+    + storage: String ("file")
+    /// Number of stream replicas.
+    + replicas: uint (1)
+}
+
+/// A key-value entry returned by `KeyValue.get`, `history`, or `KvWatcher.next`.
++ class KvEntry {
+    /// Bucket name.
+    + bucket: String ("")
+    /// Key name (without the `$KV.<bucket>.` subject prefix).
+    + key: String ("")
+    /// Raw value bytes (empty for `delete` and `purge` tombstones).
+    + value: String ("")
+    /// Monotonically increasing stream sequence number for this revision.
+    + revision: uint (0)
+    /// Creation timestamp in nanoseconds since Unix epoch (when available).
+    + created_ns: uint (0)
+    /// Number of remaining pending updates in a `watch` / `history` sequence.
+    + delta: uint (0)
+    /// Operation recorded for this revision (`put`, `delete`, or `purge`).
+    + operation: KvOperation (.put)
+}
+
+/// Runtime status and limits for a `KeyValue` bucket.
++ class KvStatus {
+    + bucket: String ("")
+    + values: uint (0)
+    + history: uint (1)
+    + ttl_ms: uint (0)
+    + bytes: uint (0)
+    + stream_info: StreamInfo
+}
+
+/// Live watcher over key updates in a `KeyValue` bucket.
++ class KvWatcher {
+    /// Bucket being watched.
+    + bucket: String
+    js: JetStream
+    push: JsPushSubscription
+    prefix_len: uint
+    ignore_deletes: bool (false)
+    stopped: bool (false)
+
+    /// Waits for and returns the next matching `KvEntry`.
+    + fn next(timeout_ms: uint (0), cancel: ?sync.CancelToken (null)) KvEntry !Error {
+        if this.stopped : throw .closed("KV watcher on '%{this.bucket}' is stopped")
+        let deadline = compute_deadline_ms(timeout_ms)
+        while true {
+            let remaining = timeout_ms
+            if deadline > 0 {
+                let now = time.mono_ms()
+                if now >= deadline {
+                    throw .timeout("Timed out waiting for KV update on '%{this.bucket}'")
+                }
+                remaining = deadline - now
+            }
+            let js_msg = this.push.next(remaining, cancel) !>
+            let entry = kv_entry_from_js_msg(this.bucket, this.prefix_len, js_msg) ! continue
+            if this.ignore_deletes && entry.operation != .put : continue
+            return entry
+        }
+    }
+
+    /// Returns the next buffered `KvEntry` without waiting, or null when empty.
+    + fn try_next() ?KvEntry !Error {
+        if this.stopped : throw .closed("KV watcher on '%{this.bucket}' is stopped")
+        while true {
+            let js_msg = this.push.try_next() !>
+            if !isset(js_msg) : return null
+            let entry = kv_entry_from_js_msg(this.bucket, this.prefix_len, js_msg) ! continue
+            if this.ignore_deletes && entry.operation != .put : continue
+            return entry
+        }
+    }
+
+    /// Stops watching, unsubscribes, and deletes the ephemeral backing consumer.
+    + fn stop() !Error {
+        if this.stopped : return
+        this.stopped = true
+        this.push.unsubscribe() _
+        this.js.delete_consumer(this.push.stream, this.push.consumer) _
+    }
+}
+
+/// JetStream Key-Value bucket backed by a NATS stream (`KV_<bucket>` / `$KV.<bucket>.*`).
++ class KeyValue {
+    /// Bucket name.
+    + bucket: String
+    /// Underlying JetStream stream name (`KV_<bucket>`).
+    + stream: String
+    js: JetStream
+    prefix: String
+
+    /// Returns the latest live `KvEntry` for `key`.
+    ///
+    /// Throws `server` if the key does not exist or its latest revision is a delete/purge tombstone.
+    + fn get(key: String) KvEntry !Error {
+        validate_kv_key(key, false) !>
+        let stored = this.js.get_last_msg(this.stream, this.prefix + key) !>
+        let entry = kv_entry_from_stored(this.bucket, key, stored)
+        if entry.operation != .put {
+            throw .server("KV key '%{key}' not found in bucket '%{this.bucket}'")
+        }
+        return entry
+    }
+
+    /// Returns a specific historical `revision` of `key`.
+    + fn get_revision(key: String, revision: uint) KvEntry !Error {
+        validate_kv_key(key, false) !>
+        let stored = this.js.get_msg(this.stream, revision) !>
+        let expected_subj = this.prefix + key
+        if stored.subject != expected_subj {
+            throw .server("KV revision %{revision} does not belong to key '%{key}'")
+        }
+        return kv_entry_from_stored(this.bucket, key, stored)
+    }
+
+    /// Stores `value` under `key` and returns the new revision number.
+    + fn put(key: String, value: String) uint !Error {
+        return this.put_bytes(key, value) !>
+    }
+
+    /// Zero-copy variant of `put` accepting a raw byte slice `value`, returning the new revision number.
+    + fn put_bytes(key: String, value: local &[u8]) uint !Error {
+        validate_kv_key(key, false) !>
+        let ack = this.js.publish_bytes(this.prefix + key, value) !>
+        return ack.seq
+    }
+
+    /// Atomically creates `key` only if it does not currently exist (or was previously deleted/purged).
+    ///
+    /// Returns the new revision number, or throws `server` if `key` already has a live value.
+    + fn create(key: String, value: local &[u8]) uint !Error {
+        validate_kv_key(key, false) !>
+        let subj = this.prefix + key
+        let ack = this.js.publish_bytes(subj, value, JsPublishOptions { expect_last_subject_seq: 0 }) ! {
+            // If a prior tombstone exists for this key, verify it is DEL/PURGE and CAS against its revision
+            let last_err = this.js.last_api_error
+            if isset(last_err) && last_err.err_code == 10071 {
+                let latest = this.js.get_last_msg(this.stream, subj) ! {
+                    throw E
+                }
+                let op = parse_kv_op_str(latest.header(KV_OP_HEADER) ?? "")
+                if op == .delete || op == .purge {
+                    let retry_ack = this.js.publish_bytes(subj, value, JsPublishOptions { expect_last_subject_seq: latest.seq }) !>
+                    return retry_ack.seq
+                }
+                throw .server("KV key '%{key}' already exists in bucket '%{this.bucket}'")
+            }
+            throw E
+        }
+        return ack.seq
+    }
+
+    /// Optimistically updates `key` only if its current revision equals `last_revision`.
+    ///
+    /// Returns the new revision number, or throws `server` on revision mismatch.
+    + fn update(key: String, value: local &[u8], last_revision: uint) uint !Error {
+        validate_kv_key(key, false) !>
+        let ack = this.js.publish_bytes(this.prefix + key, value, JsPublishOptions {
+            expect_last_subject_seq: last_revision
+        }) !>
+        return ack.seq
+    }
+
+    /// Marks `key` as deleted by appending a `DEL` tombstone (retaining prior history).
+    + fn delete(key: String, last_revision: ?uint (null)) !Error {
+        validate_kv_key(key, false) !>
+        let h = Headers.new()
+        h.set(KV_OP_HEADER, KV_OP_DELETE)
+        let _ = this.js.publish_bytes(this.prefix + key, "", JsPublishOptions {
+            expect_last_subject_seq: last_revision
+            headers: h
+        }) !>
+    }
+
+    /// Purges all historical revisions for `key` and writes a `PURGE` rollup tombstone.
+    + fn purge(key: String, last_revision: ?uint (null)) !Error {
+        validate_kv_key(key, false) !>
+        let h = Headers.new()
+        h.set(KV_OP_HEADER, KV_OP_PURGE)
+        h.set(JS_ROLLUP_HEADER, JS_ROLLUP_SUBJECT)
+        let _ = this.js.publish_bytes(this.prefix + key, "", JsPublishOptions {
+            expect_last_subject_seq: last_revision
+            headers: h
+        }) !>
+    }
+
+    /// Returns all active (non-deleted, non-purged) keys matching `filter` (default `">"`).
+    + fn keys(filter: String (">"), timeout_ms: uint (5000)) Array[String] !Error {
+        validate_kv_key(filter, true) !>
+        let info = this.js.stream_info(this.stream) !>
+        if info.state.messages == 0 : return Array[String]{}
+
+        let push = this.js.push_subscribe_with(this.stream, ConsumerConfig {
+            deliver_policy: "last_per_subject"
+            ack_policy: "none"
+            headers_only: true
+            filter_subject: this.prefix + filter
+        }) !>
+        defer {
+            push.unsubscribe() _
+            this.js.delete_consumer(this.stream, push.consumer) _
+        }
+
+        let results = Array[String]{}
+        if push.consumer_info.num_pending == 0 : return results
+
+        let deadline = compute_deadline_ms(timeout_ms)
+        while true {
+            let remaining = timeout_ms
+            if deadline > 0 {
+                let now = time.mono_ms()
+                if now >= deadline : break
+                remaining = deadline - now
+            }
+            let js_msg = push.next(remaining) ! {
+                if E is .timeout : break
+                throw E
+            }
+            let meta = js_msg.metadata() ! continue
+            let op = parse_kv_op_str(js_msg.header(KV_OP_HEADER) ?? "")
+            if op == .put && js_msg.subject.length > this.prefix.length {
+                let k = js_msg.subject.range(this.prefix.length, js_msg.subject.length - this.prefix.length)
+                results.append(k)
+            }
+            if meta.num_pending == 0 : break
+        }
+        return results
+    }
+
+    /// Returns all stored revisions for `key` in chronological order (including `delete`/`purge` tombstones).
+    + fn history(key: String, timeout_ms: uint (5000)) Array[KvEntry] !Error {
+        validate_kv_key(key, false) !>
+        let push = this.js.push_subscribe_with(this.stream, ConsumerConfig {
+            deliver_policy: "all"
+            ack_policy: "none"
+            filter_subject: this.prefix + key
+        }) !>
+        defer {
+            push.unsubscribe() _
+            this.js.delete_consumer(this.stream, push.consumer) _
+        }
+
+        let results = Array[KvEntry]{}
+        if push.consumer_info.num_pending == 0 : return results
+
+        let deadline = compute_deadline_ms(timeout_ms)
+        while true {
+            let remaining = timeout_ms
+            if deadline > 0 {
+                let now = time.mono_ms()
+                if now >= deadline : break
+                remaining = deadline - now
+            }
+            let js_msg = push.next(remaining) ! {
+                if E is .timeout : break
+                throw E
+            }
+            let entry = kv_entry_from_js_msg(this.bucket, this.prefix.length, js_msg) ! continue
+            results.append(entry)
+            if entry.delta == 0 : break
+        }
+        return results
+    }
+
+    /// Starts watching live changes matching `pattern` (supporting `*` and `>` wildcards).
+    ///
+    /// By default delivers the latest value for each matching key followed by live updates.
+    /// Set `include_history: true` to replay all stored revisions, `updates_only: true` to
+    /// only receive future updates, or `ignore_deletes: true` to skip delete/purge tombstones.
+    + fn watch(pattern: String (">"), include_history: bool (false), ignore_deletes: bool (false), updates_only: bool (false)) KvWatcher !Error {
+        validate_kv_key(pattern, true) !>
+        let policy = "last_per_subject"
+        if updates_only : policy = "new"
+        else if include_history : policy = "all"
+
+        let push = this.js.push_subscribe_with(this.stream, ConsumerConfig {
+            deliver_policy: policy
+            ack_policy: "none"
+            filter_subject: this.prefix + pattern
+        }) !>
+        return KvWatcher {
+            bucket: this.bucket
+            js: this.js
+            push: push
+            prefix_len: this.prefix.length
+            ignore_deletes: ignore_deletes
+        }
+    }
+
+    /// Returns current bucket statistics and underlying `StreamInfo`.
+    + fn status() KvStatus !Error {
+        let info = this.js.stream_info(this.stream) !>
+        let hist: uint = info.config.max_msgs_per_subject > 0 ? info.config.max_msgs_per_subject.to(uint) : 1
+        return KvStatus {
+            bucket: this.bucket
+            values: info.state.messages
+            history: hist
+            ttl_ms: info.config.max_age / 1_000_000
+            bytes: info.state.bytes
+            stream_info: info
+        }
+    }
+}
+
+extend JetStream {
+    /// Creates a new JetStream Key-Value bucket backed by stream `KV_<bucket>`.
+    + fn create_kv(config: KvConfig) KeyValue !Error {
+        validate_kv_bucket(config.bucket) !>
+        let history = config.history
+        if history == 0 : history = 1
+        if history > 64 {
+            throw .protocol("KV history cannot exceed 64 (got %{history})")
+        }
+        let stream_name = KV_STREAM_PREFIX + config.bucket
+        let prefix = KV_SUBJECT_PREFIX + config.bucket + "."
+        let stream_cfg = StreamConfig {
+            name: stream_name
+            description: config.description
+            subjects: .{ prefix + ">" }
+            max_msgs_per_subject: history.to(int)
+            max_bytes: config.max_bytes
+            max_age: config.ttl_ms * 1_000_000
+            max_msg_size: config.max_value_size
+            storage: config.storage
+            num_replicas: config.replicas > 0 ? config.replicas : 1
+            discard: "old"
+            allow_rollup_hdrs: true
+            allow_direct: true
+            deny_delete: true
+        }
+        let _ = this.create_stream(stream_cfg) !>
+        return KeyValue {
+            bucket: config.bucket
+            stream: stream_name
+            js: this
+            prefix: prefix
+        }
+    }
+
+    /// Opens an existing JetStream Key-Value bucket by name.
+    + fn kv(bucket: String) KeyValue !Error {
+        validate_kv_bucket(bucket) !>
+        let stream_name = KV_STREAM_PREFIX + bucket
+        let _ = this.stream_info(stream_name) !>
+        return KeyValue {
+            bucket: bucket
+            stream: stream_name
+            js: this
+            prefix: KV_SUBJECT_PREFIX + bucket + "."
+        }
+    }
+
+    /// Deletes a JetStream Key-Value bucket and its backing stream `KV_<bucket>`.
+    + fn delete_kv(bucket: String) bool !Error {
+        validate_kv_bucket(bucket) !>
+        return this.delete_stream(KV_STREAM_PREFIX + bucket) !>
+    }
+}
+
+/// Returns whether `bucket` is a valid JetStream KV bucket name (`[a-zA-Z0-9_-]+`).
++ fn is_valid_kv_bucket(bucket: local &[u8]) bool {
+    if bucket.length == 0 : return false
+    let i: uint = 0
+    while i < bucket.length {
+        let ch = bucket[i]
+        let ok = (ch >= 'a' && ch <= 'z')
+            || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9')
+            || ch == '_' || ch == '-'
+        if !ok : return false
+        i++
+    }
+    return true
+}
+
+/// Returns whether `key` is a valid JetStream KV key (optionally allowing `*`/`>` wildcards).
++ fn is_valid_kv_key(key: local &[u8], allow_wildcards: bool (false)) bool {
+    if !check_subject(key, allow_wildcards) : return false
+    let i: uint = 0
+    while i < key.length {
+        let ch = key[i]
+        let ok = (ch >= 'a' && ch <= 'z')
+            || (ch >= 'A' && ch <= 'Z')
+            || (ch >= '0' && ch <= '9')
+            || ch == '_' || ch == '-' || ch == '.' || ch == '/' || ch == '='
+            || (allow_wildcards && (ch == '*' || ch == '>'))
+        if !ok : return false
+        i++
+    }
+    return true
+}
+
+fn validate_kv_bucket(bucket: String) !Error {
+    if !is_valid_kv_bucket(bucket) {
+        throw .invalid_subject("Invalid KV bucket name '%{bucket}'")
+    }
+}
+
+fn validate_kv_key(key: String, allow_wildcards: bool) !Error {
+    if !is_valid_kv_key(key, allow_wildcards) {
+        throw .invalid_subject("Invalid KV key '%{key}'")
+    }
+}
+
+fn parse_kv_op_str(raw: String) KvOperation {
+    if raw == KV_OP_DELETE : return .delete
+    if raw == KV_OP_PURGE : return .purge
+    return .put
+}
+
+fn kv_entry_from_stored(bucket: String, key: String, stored: JsStoredMessage) KvEntry {
+    let op = parse_kv_op_str(stored.header(KV_OP_HEADER) ?? "")
+    return KvEntry {
+        bucket: bucket
+        key: key
+        value: op == .put ? stored.data : ""
+        revision: stored.seq
+        created_ns: parse_rfc3339_ns(stored.time)
+        delta: 0
+        operation: op
+    }
+}
+
+// Parses UTC RFC3339 timestamp (e.g. "2024-03-05T14:07:09.123456789Z") to Unix nanoseconds, or 0 on failure.
+fn parse_rfc3339_ns(ts: local &[u8]) uint {
+    if ts.length < 20 : return 0
+    if ts[4] != '-' || ts[7] != '-' || (ts[10] != 'T' && ts[10] != 't' && ts[10] != ' ') || ts[13] != ':' || ts[16] != ':' {
+        return 0
+    }
+    let year = parse_fixed_digits(ts, 0, 4) ! return 0
+    let month = parse_fixed_digits(ts, 5, 2) ! return 0
+    let day = parse_fixed_digits(ts, 8, 2) ! return 0
+    let hour = parse_fixed_digits(ts, 11, 2) ! return 0
+    let minute = parse_fixed_digits(ts, 14, 2) ! return 0
+    let second = parse_fixed_digits(ts, 17, 2) ! return 0
+    if year < 1970 || month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 60 {
+        return 0
+    }
+
+    let pos: uint = 19
+    let nanos: uint = 0
+    if pos < ts.length && ts[pos] == '.' {
+        pos++
+        let mult: uint = 100_000_000
+        while pos < ts.length && ts[pos] >= '0' && ts[pos] <= '9' {
+            if mult > 0 {
+                nanos += (ts[pos] - '0').to(uint) * mult
+                mult /= 10
+            }
+            pos++
+        }
+    }
+
+    let tz_offset_sec: int = 0
+    if pos < ts.length {
+        let tz = ts[pos]
+        if tz == '+' || tz == '-' {
+            if pos + 6 <= ts.length && ts[pos + 3] == ':' {
+                let oh = parse_fixed_digits(ts, pos + 1, 2) ! return 0
+                let om = parse_fixed_digits(ts, pos + 4, 2) ! return 0
+                let delta = (oh * 3600 + om * 60).to(int)
+                tz_offset_sec = tz == '+' ? delta : -delta
+            }
+        }
+    }
+
+    // Civil-from-days inverse (Howard Hinnant algorithm)
+    let y = year.to(int) - (month <= 2 ? 1 : 0)
+    let era = y / 400
+    let yoe = (y - era * 400).to(uint)
+    let m_adj = month > 2 ? month - 3 : month + 9
+    let doy = (153 * m_adj + 2) / 5 + day - 1
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+    let days = era * 146097 + doe.to(int) - 719468
+    let total_sec = days * 86400 + (hour * 3600 + minute * 60 + second).to(int) - tz_offset_sec
+    if total_sec < 0 : return 0
+    return total_sec.to(uint) * 1_000_000_000 + nanos
+}
+
+fn parse_fixed_digits(s: local &[u8], start: uint, count: uint) uint !Error {
+    if start + count > s.length : throw .protocol("Invalid timestamp")
+    let val: uint = 0
+    let i: uint = 0
+    while i < count {
+        let ch = s[start + i]
+        if ch < '0' || ch > '9' : throw .protocol("Invalid digit in timestamp")
+        val = val * 10 + (ch - '0').to(uint)
+        i++
+    }
+    return val
+}
+
+fn kv_entry_from_js_msg(bucket: String, prefix_len: uint, js_msg: JsMessage) KvEntry !Error {
+    let subj = js_msg.subject
+    if subj.length <= prefix_len {
+        throw .protocol("KV message subject '%{subj}' shorter than bucket prefix")
+    }
+    let key = subj.range(prefix_len, subj.length - prefix_len)
+    let op = parse_kv_op_str(js_msg.header(KV_OP_HEADER) ?? "")
+    let rev: uint = 0
+    let ts: uint = 0
+    let delta: uint = 0
+    let meta = js_msg.metadata() ! null
+    if isset(meta) {
+        rev = meta.stream_seq
+        ts = meta.timestamp_ns
+        delta = meta.num_pending
+    }
+    return KvEntry {
+        bucket: bucket
+        key: key
+        value: op == .put ? js_msg.payload : ""
+        revision: rev
+        created_ns: ts
+        delta: delta
+        operation: op
+    }
+}

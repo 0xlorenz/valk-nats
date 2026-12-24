@@ -1,0 +1,1020 @@
+use valk.json
+use valk.crypto
+use valk.sync
+use valk.time
+
+value DEFAULT_JS_API_PREFIX ("$JS.API")
+
+/// Configuration options for creating a `JetStream` context.
++ class JsOptions {
+    /// Optional JetStream domain; when set, API prefix defaults to `$JS.<domain>.API`.
+    + domain: String ("")
+    /// Explicit JetStream API subject prefix (overrides `domain`; defaults to `$JS.API`).
+    + api_prefix: String ("")
+    /// Default timeout in milliseconds for JetStream API and publish requests.
+    + timeout_ms: uint (5000)
+}
+
+/// Structured error returned inside a JetStream JSON API response.
++ class JsApiError {
+    /// HTTP-style status code (e.g. `404`, `400`, `503`).
+    + code: uint (0)
+    /// NATS JetStream-specific error code (e.g. `10059` stream not found, `10071` wrong last sequence).
+    + err_code: uint (0)
+    /// Human-readable error description from the server.
+    + description: String ("")
+}
+
+/// Resource limits reported in `JsAccountInfo`.
++ class JsAccountLimits {
+    + max_memory: int (0)
+    + max_storage: int (0)
+    + max_streams: int (0)
+    + max_consumers: int (0)
+    + max_ack_pending: int (0)
+    + memory_max_stream_bytes: int (0)
+    + storage_max_stream_bytes: int (0)
+    + max_bytes_required: bool (false)
+}
+
+/// Account-level JetStream usage and limits returned by `JetStream.account_info`.
++ class JsAccountInfo {
+    + memory: uint (0)
+    + storage: uint (0)
+    + streams: uint (0)
+    + consumers: uint (0)
+    + domain: String ("")
+    + limits: JsAccountLimits (.{})
+}
+
+/// Configuration for creating or updating a JetStream stream.
++ class StreamConfig {
+    /// Unique stream name (single token without spaces, dots, or wildcards).
+    + name: String
+    /// Optional human-readable description.
+    + description: String ("") `omitempty`
+    /// Subject patterns captured by this stream (e.g. `.{ "orders.*" }`).
+    + subjects: Array[String] (.{}) `omitempty`
+    /// Retention policy: `"limits"`, `"interest"`, or `"workqueue"`.
+    + retention: String ("limits")
+    /// Maximum number of consumers (`-1` = unlimited).
+    + max_consumers: int (-1)
+    /// Maximum number of messages (`-1` = unlimited).
+    + max_msgs: int (-1)
+    /// Maximum total bytes (`-1` = unlimited).
+    + max_bytes: int (-1)
+    /// Maximum message age in nanoseconds (`0` = unlimited).
+    + max_age: uint (0)
+    /// Maximum messages retained per distinct subject (`-1` = unlimited).
+    + max_msgs_per_subject: int (-1)
+    /// Maximum size of a single message in bytes (`-1` = unlimited).
+    + max_msg_size: int (-1)
+    /// Storage backend: `"file"` or `"memory"`.
+    + storage: String ("file")
+    /// Number of stream replicas in a cluster.
+    + num_replicas: uint (1)
+    /// Discard policy when limits are reached: `"old"` or `"new"`.
+    + discard: String ("old")
+    /// Deduplication tracking window in nanoseconds (`0` uses server default).
+    + duplicate_window: uint (0) `omitempty`
+    /// Whether `Nats-Rollup` headers are permitted on this stream.
+    + allow_rollup_hdrs: bool (false) `omitempty`
+    /// Whether direct read API (`$JS.API.DIRECT.GET.*`) is enabled.
+    + allow_direct: bool (false) `omitempty`
+    /// Disallow deleting individual messages.
+    + deny_delete: bool (false) `omitempty`
+    /// Disallow purging the stream.
+    + deny_purge: bool (false) `omitempty`
+    /// Optional user-defined stream metadata.
+    + metadata: Map[String] (.{}) `omitempty`
+}
+
+/// Live runtime state of a JetStream stream.
++ class StreamState {
+    + messages: uint (0)
+    + bytes: uint (0)
+    + first_seq: uint (0)
+    + first_ts: String ("")
+    + last_seq: uint (0)
+    + last_ts: String ("")
+    + consumer_count: uint (0)
+    + num_subjects: uint (0)
+}
+
+/// Metadata and state of a JetStream stream.
++ class StreamInfo {
+    + config: StreamConfig (.{ name: "" })
+    + created: String ("")
+    + state: StreamState (.{})
+}
+
+/// Acknowledgement returned by the server for a JetStream publish.
++ class PubAck {
+    /// Stream that stored the published message.
+    + stream: String ("")
+    /// Stream sequence number assigned to the message.
+    + seq: uint (0)
+    /// JetStream domain, if any.
+    + domain: String ("")
+    /// True if the server detected this message as a duplicate via `Nats-Msg-Id`.
+    + duplicate: bool (false)
+}
+
+/// Optional headers and preconditions for `JetStream.publish` / `publish_bytes`.
++ class JsPublishOptions {
+    /// Sets `Nats-Msg-Id` for server-side publish deduplication.
+    + msg_id: String ("")
+    /// Sets `Nats-Expected-Stream` to reject publishing into an unexpected stream.
+    + expect_stream: String ("")
+    /// Sets `Nats-Expected-Last-Msg-Id` for optimistic concurrency control.
+    + expect_last_msg_id: String ("")
+    /// Sets `Nats-Expected-Last-Sequence` (`0` asserts the stream is empty).
+    + expect_last_seq: ?uint (null)
+    /// Sets `Nats-Expected-Last-Subject-Sequence` (`0` asserts the subject has no messages).
+    + expect_last_subject_seq: ?uint (null)
+    /// Optional additional NATS/1.0 headers attached to the published message.
+    + headers: ?Headers (null)
+    /// Optional timeout override in milliseconds (`0` uses `JetStream.timeout_ms`).
+    + timeout_ms: uint (0)
+}
+
+/// A stored message fetched directly from a stream via `get_msg` or `get_last_msg`.
++ class JsStoredMessage {
+    + subject: String ("")
+    + seq: uint (0)
+    + data: String ("")
+    + headers: Map[String] (.{})
+    + all_headers: Map[Array[String]] (.{})
+    + time: String ("")
+
+    /// Returns the first header value for `name`, or null when absent.
+    + fn header(name: String) ?String {
+        let single = this.headers.get(name) ! null
+        if isset(single) : return single
+        let multi = this.all_headers.get(name) ! null
+        if isset(multi) : return multi.get(0) ! null
+        return null
+    }
+
+    /// Returns all header values for `name` (in wire order), or an empty array when absent.
+    + fn header_values(name: String) Array[String] {
+        let multi = this.all_headers.get(name) ! null
+        if isset(multi) : return multi
+        let single = this.headers.get(name) ! null
+        if isset(single) : return .{ single }
+        return Array[String]{}
+    }
+}
+
+/// Configuration for creating a JetStream pull or push consumer.
++ class ConsumerConfig {
+    /// Durable consumer name (persisted across disconnects).
+    + durable_name: String ("") `omitempty`
+    /// Consumer name (for ephemeral or durable named consumers).
+    + name: String ("") `omitempty`
+    /// Optional description.
+    + description: String ("") `omitempty`
+    /// Delivery subject for push consumers; leave empty for pull consumers.
+    + deliver_subject: String ("") `omitempty`
+    /// Optional queue group for push consumer load-balancing.
+    + deliver_group: String ("") `omitempty`
+    /// Delivery policy: `"all"`, `"last"`, `"new"`, `"by_start_sequence"`, `"by_start_time"`, or `"last_per_subject"`.
+    + deliver_policy: String ("all")
+    /// Starting stream sequence when `deliver_policy` is `"by_start_sequence"`.
+    + opt_start_seq: uint (0) `omitempty`
+    /// Starting RFC3339 timestamp when `deliver_policy` is `"by_start_time"`.
+    + opt_start_time: String ("") `omitempty`
+    /// Acknowledgement policy: `"explicit"`, `"none"`, or `"all"`.
+    + ack_policy: String ("explicit")
+    /// Acknowledgement wait duration in nanoseconds (`0` uses server default).
+    + ack_wait: uint (0) `omitempty`
+    /// Maximum redelivery attempts (`0` uses server default, `-1` = unlimited).
+    + max_deliver: int (0) `omitempty`
+    /// Optional subject filter for this consumer.
+    + filter_subject: String ("") `omitempty`
+    /// Optional multi-subject filters (NATS 2.10+).
+    + filter_subjects: Array[String] (.{}) `omitempty`
+    /// Replay policy: `"instant"` or `"original"`.
+    + replay_policy: String ("instant")
+    /// Maximum unacknowledged messages in flight (`0` uses server default).
+    + max_ack_pending: int (0) `omitempty`
+    /// Maximum waiting pull requests (`0` uses server default).
+    + max_waiting: int (0) `omitempty`
+    /// Deliver headers only without message payload.
+    + headers_only: bool (false) `omitempty`
+    /// Idle heartbeat interval in nanoseconds for push consumers (`0` = disabled).
+    + idle_heartbeat: uint (0) `omitempty`
+    /// Inactivity duration in nanoseconds before an ephemeral consumer is removed.
+    + inactive_threshold: uint (0) `omitempty`
+}
+
+/// Sequence cursor pair in `ConsumerInfo`.
++ class ConsumerSequenceInfo {
+    + consumer_seq: uint (0)
+    + stream_seq: uint (0)
+}
+
+/// Runtime metadata and state of a JetStream consumer.
++ class ConsumerInfo {
+    + stream_name: String ("")
+    + name: String ("")
+    + created: String ("")
+    + config: ConsumerConfig (.{})
+    + delivered: ConsumerSequenceInfo (.{})
+    + ack_floor: ConsumerSequenceInfo (.{})
+    + num_ack_pending: int (0)
+    + num_redelivered: int (0)
+    + num_waiting: int (0)
+    + num_pending: uint (0)
+}
+
+/// Metadata parsed from a JetStream message's `$JS.ACK.*` reply subject.
++ class JsMetadata {
+    + stream: String ("")
+    + consumer: String ("")
+    + num_delivered: uint (0)
+    + stream_seq: uint (0)
+    + consumer_seq: uint (0)
+    + timestamp_ns: uint (0)
+    + num_pending: uint (0)
+    + domain: String ("")
+}
+
+/// A JetStream message with acknowledgement helpers (`ack`, `nak`, `in_progress`, `term`, `ack_sync`).
++ class JsMessage {
+    /// Underlying core NATS message.
+    + msg: Message
+    client: Client
+
+    /// Subject the message was published to.
+    + get subject: String {
+        return this.msg.subject
+    }
+
+    /// Raw message payload bytes.
+    + get payload: String {
+        return this.msg.payload
+    }
+
+    /// Reply subject (typically `$JS.ACK.*`).
+    + get reply: String {
+        return this.msg.reply
+    }
+
+    /// Single-value view of NATS/1.0 headers attached to this message.
+    + get headers: Map[String] {
+        return this.msg.headers
+    }
+
+    /// Returns the first header value for `name`, or null when absent.
+    + fn header(name: String) ?String {
+        return this.msg.header(name)
+    }
+
+    /// Returns all header values for `name`, or an empty array when absent.
+    + fn header_values(name: String) Array[String] {
+        return this.msg.header_values(name)
+    }
+
+    /// Parses JetStream stream/consumer sequence metadata from `this.msg.reply`.
+    + fn metadata() JsMetadata !Error {
+        return parse_js_metadata(this.msg.reply) !>
+    }
+
+    /// Positively acknowledges this message (`+ACK`).
+    + fn ack() !Error {
+        this.require_reply() !>
+        this.client.publish_bytes(this.msg.reply, "+ACK") !>
+    }
+
+    /// Positively acknowledges this message (`+ACK`) and waits for server confirmation.
+    + fn ack_sync(timeout_ms: uint (5000)) !Error {
+        this.require_reply() !>
+        let _ = this.client.request_bytes(this.msg.reply, "+ACK", timeout_ms) !>
+    }
+
+    /// Negatively acknowledges this message (`-NAK`) so the server redelivers it immediately.
+    + fn nak() !Error {
+        this.require_reply() !>
+        this.client.publish_bytes(this.msg.reply, "-NAK") !>
+    }
+
+    /// Negatively acknowledges this message and requests redelivery after `delay_ms` milliseconds.
+    + fn nak_with_delay(delay_ms: uint) !Error {
+        this.require_reply() !>
+        let delay_ns = delay_ms * 1_000_000
+        let body = ByteBuffer.new(32)
+        body.write("-NAK {\"delay\":")
+        body.write_uint_ascii(delay_ns)
+        body.write_byte('}')
+        this.client.publish_bytes(this.msg.reply, body) !>
+    }
+
+    /// Tells JetStream this message is still being processed (`+WPI`), resetting `ack_wait`.
+    + fn in_progress() !Error {
+        this.require_reply() !>
+        this.client.publish_bytes(this.msg.reply, "+WPI") !>
+    }
+
+    /// Terminates redelivery for this message permanently (`+TERM` with optional `reason`).
+    + fn term(reason: String ("")) !Error {
+        this.require_reply() !>
+        if reason.length == 0 {
+            this.client.publish_bytes(this.msg.reply, "+TERM") !>
+            return
+        }
+        let body = ByteBuffer.new(6 + reason.length)
+        body.write("+TERM ")
+        body.write(reason)
+        this.client.publish_bytes(this.msg.reply, body) !>
+    }
+
+    fn require_reply() !Error {
+        if this.msg.reply.length == 0 {
+            throw .invalid_subject("JetStream message on '%{this.msg.subject}' has no ACK reply subject")
+        }
+    }
+}
+
+/// A pull-based JetStream consumer handle for batch fetching messages on demand.
++ class JsPullSubscription {
+    /// Stream name this pull consumer reads from.
+    + stream: String
+    /// Consumer name on `stream`.
+    + consumer: String
+    js: JetStream
+    closed: bool (false)
+
+    /// Fetches up to `batch` messages from the pull consumer.
+    ///
+    /// When `no_wait` is true, returns immediately with whatever messages are currently
+    /// available (possibly empty) instead of waiting up to `timeout_ms`.
+    + fn fetch(batch: uint, timeout_ms: uint (5000), no_wait: bool (false), cancel: ?sync.CancelToken (null)) Array[JsMessage] !Error {
+        if this.closed : throw .closed("JetStream pull subscription is closed")
+        if batch == 0 : return Array[JsMessage]{}
+        if isset(cancel) && cancel.is_cancelled() {
+            throw .closed("JetStream pull fetch was cancelled")
+        }
+
+        let reply = new_inbox(this.js.client.config.inbox_prefix)
+        let sub = this.js.client.subscribe(reply) !>
+        defer sub.unsubscribe() _
+
+        let next_subj = this.js.api_prefix + ".CONSUMER.MSG.NEXT." + this.stream + "." + this.consumer
+        let wait_ms = timeout_ms > 0 ? timeout_ms : this.js.timeout_ms
+        let req_buf = ByteBuffer.new(64)
+        req_buf.write("{\"batch\":")
+        req_buf.write_uint_ascii(batch)
+        if no_wait {
+            req_buf.write(",\"no_wait\":true")
+        } else if wait_ms > 0 {
+            req_buf.write(",\"expires\":")
+            req_buf.write_uint_ascii(wait_ms * 1_000_000)
+        }
+        req_buf.write_byte('}')
+
+        this.js.client.publish_bytes(next_subj, req_buf, reply) !>
+
+        let results = Array[JsMessage]{}
+        let deadline = compute_deadline_ms(wait_ms)
+        while results.length < batch {
+            let remaining: uint = 0
+            if deadline > 0 {
+                let now = time.mono_ms()
+                if now >= deadline : break
+                remaining = deadline - now
+            }
+            let msg = sub.next(remaining, cancel) ! {
+                if E is .timeout : break
+                throw E
+            }
+            if msg.status == "100" : continue
+            if msg.status == "404" || msg.status == "408" : break
+            if msg.status.length > 0 {
+                throw .server("JetStream pull error (%{msg.status}): %{msg.status_description}")
+            }
+            results.append(JsMessage { msg: msg, client: this.js.client })
+        }
+        return results
+    }
+
+    /// Fetches a single message from the pull consumer, throwing `timeout` if none arrives.
+    + fn fetch_next(timeout_ms: uint (5000), cancel: ?sync.CancelToken (null)) JsMessage !Error {
+        let batch = this.fetch(1, timeout_ms, false, cancel) !>
+        let first = batch.get(0) ! {
+            throw .timeout("Timed out fetching JetStream message from '%{this.stream}/%{this.consumer}'")
+        }
+        return first
+    }
+
+    /// Closes this pull subscription handle.
+    + fn close() {
+        this.closed = true
+    }
+}
+
+/// A push-based JetStream consumer subscription.
++ class JsPushSubscription {
+    /// Underlying core NATS subscription receiving pushed messages.
+    + sub: Subscription
+    /// Stream name this consumer reads from.
+    + stream: String
+    /// Consumer name on `stream`.
+    + consumer: String
+    /// Consumer metadata returned when the consumer was created.
+    + consumer_info: ConsumerInfo
+    client: Client
+
+    /// Waits for and returns the next JetStream message (skipping `100` Idle Heartbeats).
+    + fn next(timeout_ms: uint (0), cancel: ?sync.CancelToken (null)) JsMessage !Error {
+        let deadline = compute_deadline_ms(timeout_ms)
+        while true {
+            let remaining = timeout_ms
+            if deadline > 0 {
+                let now = time.mono_ms()
+                if now >= deadline {
+                    throw .timeout("Timed out waiting for JetStream message on '%{this.stream}/%{this.consumer}'")
+                }
+                remaining = deadline - now
+            }
+            let msg = this.sub.next(remaining, cancel) !>
+            if msg.status == "100" : continue
+            return JsMessage { msg: msg, client: this.client }
+        }
+    }
+
+    /// Returns the next buffered JetStream message without waiting, or null when empty.
+    + fn try_next() ?JsMessage !Error {
+        while true {
+            let msg = this.sub.try_next() !>
+            if !isset(msg) : return null
+            if msg.status == "100" : continue
+            return JsMessage { msg: msg, client: this.client }
+        }
+    }
+
+    /// Gracefully drains the underlying push subscription.
+    + fn drain(timeout_ms: uint (5000)) !Error {
+        this.sub.drain(timeout_ms) !>
+    }
+
+    /// Immediately unsubscribes the underlying push subscription.
+    + fn unsubscribe() !Error {
+        this.sub.unsubscribe() !>
+    }
+}
+
+/// JetStream API client operating over a connected NATS `Client` (`$JS.API.*`).
++ class JetStream {
+    /// Underlying NATS client connection.
+    + client: Client
+    /// JetStream API subject prefix (e.g. `"$JS.API"` or `"$JS.<domain>.API"`).
+    + api_prefix: String
+    /// Default request timeout in milliseconds.
+    + timeout_ms: uint (5000)
+    /// Most recent structured JetStream API error received, if any.
+    ~ last_api_error: ?JsApiError (null)
+
+    /// Creates a `JetStream` context bound to `client` with optional `options`.
+    + static fn new(client: Client, options: ?JsOptions (null)) JetStream {
+        let prefix = DEFAULT_JS_API_PREFIX
+        let timeout: uint = 5000
+        if isset(options) {
+            if options.api_prefix.length > 0 {
+                prefix = trim_trailing_dot(options.api_prefix)
+            } else if options.domain.length > 0 {
+                prefix = "$JS." + options.domain + ".API"
+            }
+            if options.timeout_ms > 0 : timeout = options.timeout_ms
+        }
+        return JetStream {
+            client: client
+            api_prefix: prefix
+            timeout_ms: timeout
+        }
+    }
+
+    /// Queries account-level JetStream usage and limits (`$JS.API.INFO`).
+    + fn account_info(timeout_ms: uint (0)) JsAccountInfo !Error {
+        let doc = this.api_request(this.api_prefix + ".INFO", "", timeout_ms) !>
+        return doc.to_type[JsAccountInfo]() ! {
+            throw .protocol("Invalid JetStream account info response")
+        }
+    }
+
+    /// Creates a new JetStream stream (`$JS.API.STREAM.CREATE.<name>`).
+    + fn create_stream(config: StreamConfig) StreamInfo !Error {
+        validate_js_name("stream", config.name) !>
+        let body = json.encode(config)
+        let doc = this.api_request(this.api_prefix + ".STREAM.CREATE." + config.name, body) !>
+        return doc.to_type[StreamInfo]() ! {
+            throw .protocol("Invalid JetStream StreamInfo response")
+        }
+    }
+
+    /// Updates an existing JetStream stream (`$JS.API.STREAM.UPDATE.<name>`).
+    + fn update_stream(config: StreamConfig) StreamInfo !Error {
+        validate_js_name("stream", config.name) !>
+        let body = json.encode(config)
+        let doc = this.api_request(this.api_prefix + ".STREAM.UPDATE." + config.name, body) !>
+        return doc.to_type[StreamInfo]() ! {
+            throw .protocol("Invalid JetStream StreamInfo response")
+        }
+    }
+
+    /// Deletes a JetStream stream by `name` (`$JS.API.STREAM.DELETE.<name>`).
+    + fn delete_stream(name: String) bool !Error {
+        validate_js_name("stream", name) !>
+        let doc = this.api_request(this.api_prefix + ".STREAM.DELETE." + name, "") !>
+        return doc["success"].bool
+    }
+
+    /// Retrieves metadata and live state for stream `name` (`$JS.API.STREAM.INFO.<name>`).
+    + fn stream_info(name: String) StreamInfo !Error {
+        validate_js_name("stream", name) !>
+        let doc = this.api_request(this.api_prefix + ".STREAM.INFO." + name, "") !>
+        return doc.to_type[StreamInfo]() ! {
+            throw .protocol("Invalid JetStream StreamInfo response")
+        }
+    }
+
+    /// Purges messages from stream `name`, returning the number of messages purged.
+    ///
+    /// Optionally limits purging to a subject `filter`, up to `seq`, or keeping `keep` tail messages.
+    + fn purge_stream(name: String, filter: String (""), seq: uint (0), keep: uint (0)) uint !Error {
+        validate_js_name("stream", name) !>
+        let req = JsPurgeRequest { filter: filter, seq: seq, keep: keep }
+        let body = (filter.length == 0 && seq == 0 && keep == 0) ? "" : json.encode(req)
+        let doc = this.api_request(this.api_prefix + ".STREAM.PURGE." + name, body) !>
+        let resp = doc.to_type[JsPurgeResponse]() ! {
+            throw .protocol("Invalid JetStream purge response")
+        }
+        return resp.purged
+    }
+
+    /// Lists all streams (optionally filtered by matching `subject`), handling pagination automatically.
+    + fn list_streams(subject: String ("")) Array[StreamInfo] !Error {
+        let results = Array[StreamInfo]{}
+        let offset: uint = 0
+        while true {
+            let req = JsListRequest { offset: offset, subject: subject }
+            let body = (offset == 0 && subject.length == 0) ? "" : json.encode(req)
+            let doc = this.api_request(this.api_prefix + ".STREAM.LIST", body) !>
+            let resp = doc.to_type[JsStreamListResponse]() ! {
+                throw .protocol("Invalid JetStream stream list response")
+            }
+            each resp.streams as item : results.append(item)
+            if resp.streams.length == 0 || results.length >= resp.total : break
+            offset = results.length
+        }
+        return results
+    }
+
+    /// Lists stream names (optionally filtered by matching `subject`), handling pagination automatically.
+    + fn list_stream_names(subject: String ("")) Array[String] !Error {
+        let results = Array[String]{}
+        let offset: uint = 0
+        while true {
+            let req = JsListRequest { offset: offset, subject: subject }
+            let body = (offset == 0 && subject.length == 0) ? "" : json.encode(req)
+            let doc = this.api_request(this.api_prefix + ".STREAM.NAMES", body) !>
+            let resp = doc.to_type[JsStreamNamesResponse]() ! {
+                throw .protocol("Invalid JetStream stream names response")
+            }
+            each resp.streams as name : results.append(name)
+            if resp.streams.length == 0 || results.length >= resp.total : break
+            offset = results.length
+        }
+        return results
+    }
+
+    /// Fetches a stored message by stream sequence number (`$JS.API.STREAM.MSG.GET.<stream>`).
+    + fn get_msg(stream: String, seq: uint) JsStoredMessage !Error {
+        validate_js_name("stream", stream) !>
+        let req = JsMsgGetRequest { seq: seq }
+        let doc = this.api_request(this.api_prefix + ".STREAM.MSG.GET." + stream, json.encode(req)) !>
+        return decode_stored_message(doc) !>
+    }
+
+    /// Fetches the latest stored message for `subject` in `stream` (`$JS.API.STREAM.MSG.GET.<stream>`).
+    + fn get_last_msg(stream: String, subject: String) JsStoredMessage !Error {
+        validate_js_name("stream", stream) !>
+        if !is_valid_subject(subject) {
+            throw .invalid_subject("Invalid subject '%{subject}'")
+        }
+        let req = JsMsgGetRequest { last_by_subj: subject }
+        let doc = this.api_request(this.api_prefix + ".STREAM.MSG.GET." + stream, json.encode(req)) !>
+        return decode_stored_message(doc) !>
+    }
+
+    /// Deletes a stored message by sequence number (`$JS.API.STREAM.MSG.DELETE.<stream>`).
+    + fn delete_msg(stream: String, seq: uint, erase: bool (true)) bool !Error {
+        validate_js_name("stream", stream) !>
+        let req = JsMsgDeleteRequest { seq: seq, no_erase: !erase }
+        let doc = this.api_request(this.api_prefix + ".STREAM.MSG.DELETE." + stream, json.encode(req)) !>
+        return doc["success"].bool
+    }
+
+    /// Publishes `payload` to JetStream `subject` and waits for a `PubAck`.
+    + fn publish(subject: String, payload: String, options: ?JsPublishOptions (null)) PubAck !Error {
+        return this.publish_bytes(subject, payload, options) !>
+    }
+
+    /// Zero-copy variant of `publish` accepting a raw byte slice `payload` and returning a `PubAck`.
+    + fn publish_bytes(subject: String, payload: local &[u8], options: ?JsPublishOptions (null)) PubAck !Error {
+        let timeout = this.timeout_ms
+        let hdrs: ?Headers = null
+        if isset(options) {
+            if options.timeout_ms > 0 : timeout = options.timeout_ms
+            let has_opt_hdr = options.msg_id.length > 0
+                || options.expect_stream.length > 0
+                || options.expect_last_msg_id.length > 0
+                || isset(options.expect_last_seq)
+                || isset(options.expect_last_subject_seq)
+                || isset(options.headers)
+            if has_opt_hdr {
+                let h = Headers.new()
+                let extra = options.headers
+                if isset(extra) {
+                    each extra.entries as vals, key {
+                        each vals as val : h.add(key, val)
+                    }
+                }
+                if options.msg_id.length > 0 : h.set("Nats-Msg-Id", options.msg_id)
+                if options.expect_stream.length > 0 : h.set("Nats-Expected-Stream", options.expect_stream)
+                if options.expect_last_msg_id.length > 0 : h.set("Nats-Expected-Last-Msg-Id", options.expect_last_msg_id)
+                let exp_seq = options.expect_last_seq
+                if isset(exp_seq) : h.set("Nats-Expected-Last-Sequence", "" + exp_seq)
+                let exp_subj_seq = options.expect_last_subject_seq
+                if isset(exp_subj_seq) : h.set("Nats-Expected-Last-Subject-Sequence", "" + exp_subj_seq)
+                hdrs = h
+            }
+        }
+
+        let reply = isset(hdrs)
+            ? (this.client.request_with_headers(subject, payload, hdrs, timeout) !>)
+            : (this.client.request_bytes(subject, payload, timeout) !>)
+
+        let doc = json.decode(reply.payload) ! {
+            throw .protocol("Invalid JetStream PubAck JSON: %{E.message}")
+        }
+        this.check_api_error(doc) !>
+        return doc.to_type[PubAck]() ! {
+            throw .protocol("Invalid JetStream PubAck response")
+        }
+    }
+
+    /// Creates or updates a consumer on `stream`.
+    + fn create_consumer(stream: String, config: ConsumerConfig) ConsumerInfo !Error {
+        validate_js_name("stream", stream) !>
+        let api_subj = ""
+        if config.durable_name.length > 0 {
+            validate_js_name("consumer", config.durable_name) !>
+            api_subj = this.api_prefix + ".CONSUMER.DURABLE.CREATE." + stream + "." + config.durable_name
+        } else if config.name.length > 0 {
+            validate_js_name("consumer", config.name) !>
+            api_subj = this.api_prefix + ".CONSUMER.CREATE." + stream + "." + config.name
+        } else {
+            api_subj = this.api_prefix + ".CONSUMER.CREATE." + stream
+        }
+        let req = JsCreateConsumerRequest { stream_name: stream, config: config }
+        let doc = this.api_request(api_subj, json.encode(req)) !>
+        return doc.to_type[ConsumerInfo]() ! {
+            throw .protocol("Invalid JetStream ConsumerInfo response")
+        }
+    }
+
+    /// Retrieves metadata and state for `consumer` on `stream`.
+    + fn consumer_info(stream: String, consumer: String) ConsumerInfo !Error {
+        validate_js_name("stream", stream) !>
+        validate_js_name("consumer", consumer) !>
+        let doc = this.api_request(this.api_prefix + ".CONSUMER.INFO." + stream + "." + consumer, "") !>
+        return doc.to_type[ConsumerInfo]() ! {
+            throw .protocol("Invalid JetStream ConsumerInfo response")
+        }
+    }
+
+    /// Deletes `consumer` on `stream`.
+    + fn delete_consumer(stream: String, consumer: String) bool !Error {
+        validate_js_name("stream", stream) !>
+        validate_js_name("consumer", consumer) !>
+        let doc = this.api_request(this.api_prefix + ".CONSUMER.DELETE." + stream + "." + consumer, "") !>
+        return doc["success"].bool
+    }
+
+    /// Lists all consumers on `stream`, handling pagination automatically.
+    + fn list_consumers(stream: String) Array[ConsumerInfo] !Error {
+        validate_js_name("stream", stream) !>
+        let results = Array[ConsumerInfo]{}
+        let offset: uint = 0
+        while true {
+            let body = offset == 0 ? "" : json.encode(JsListRequest { offset: offset })
+            let doc = this.api_request(this.api_prefix + ".CONSUMER.LIST." + stream, body) !>
+            let resp = doc.to_type[JsConsumerListResponse]() ! {
+                throw .protocol("Invalid JetStream consumer list response")
+            }
+            each resp.consumers as item : results.append(item)
+            if resp.consumers.length == 0 || results.length >= resp.total : break
+            offset = results.length
+        }
+        return results
+    }
+
+    /// Binds a `JsPullSubscription` handle to an existing pull `consumer` on `stream`.
+    + fn pull_subscribe(stream: String, consumer: String) JsPullSubscription !Error {
+        validate_js_name("stream", stream) !>
+        validate_js_name("consumer", consumer) !>
+        return JsPullSubscription {
+            stream: stream
+            consumer: consumer
+            js: this
+        }
+    }
+
+    /// Creates a pull consumer on `stream` with `config` and returns a `JsPullSubscription`.
+    + fn create_pull_consumer(stream: String, config: ConsumerConfig) JsPullSubscription !Error {
+        if config.deliver_subject.length > 0 {
+            throw .protocol("Pull consumer cannot set deliver_subject")
+        }
+        let info = this.create_consumer(stream, config) !>
+        return JsPullSubscription {
+            stream: stream
+            consumer: info.name
+            js: this
+        }
+    }
+
+    /// Creates a push consumer for `subject` (with optional `durable`, `queue`, and `stream`)
+    /// and returns a `JsPushSubscription`.
+    ///
+    /// When `stream` is empty, resolves the stream matching `subject` via `list_stream_names`.
+    + fn push_subscribe(subject: String, durable: String (""), queue: String (""), stream: String ("")) JsPushSubscription !Error {
+        if !is_valid_sub_subject(subject) {
+            throw .invalid_subject("Invalid JetStream filter subject '%{subject}'")
+        }
+        let target_stream = stream
+        if target_stream.length == 0 {
+            let names = this.list_stream_names(subject) !>
+            target_stream = names.get(0) ! {
+                throw .server("No JetStream stream matches subject '%{subject}'")
+            }
+        }
+        let cfg = ConsumerConfig {
+            durable_name: durable
+            deliver_group: queue
+            filter_subject: subject
+            ack_policy: "explicit"
+        }
+        return this.push_subscribe_with(target_stream, cfg) !>
+    }
+
+    /// Creates a push consumer on `stream` using `config` (auto-assigning an inbox `deliver_subject`
+    /// if empty) and subscribes before consumer creation so no messages are missed.
+    + fn push_subscribe_with(stream: String, config: ConsumerConfig) JsPushSubscription !Error {
+        validate_js_name("stream", stream) !>
+        let deliver_subject = config.deliver_subject.length > 0
+            ? config.deliver_subject
+            : new_inbox(this.client.config.inbox_prefix)
+        let sub = this.client.subscribe(deliver_subject, config.deliver_group) !>
+
+        // Ensure consumer config uses our subscribed deliver_subject
+        let eff = ConsumerConfig {
+            durable_name: config.durable_name
+            name: config.name
+            description: config.description
+            deliver_subject: deliver_subject
+            deliver_group: config.deliver_group
+            deliver_policy: config.deliver_policy
+            opt_start_seq: config.opt_start_seq
+            opt_start_time: config.opt_start_time
+            ack_policy: config.ack_policy
+            ack_wait: config.ack_wait
+            max_deliver: config.max_deliver
+            filter_subject: config.filter_subject
+            filter_subjects: config.filter_subjects
+            replay_policy: config.replay_policy
+            max_ack_pending: config.max_ack_pending
+            max_waiting: config.max_waiting
+            headers_only: config.headers_only
+            idle_heartbeat: config.idle_heartbeat
+            inactive_threshold: config.inactive_threshold
+        }
+        let info = this.create_consumer(stream, eff) ! {
+            sub.unsubscribe() _
+            throw E
+        }
+        return JsPushSubscription {
+            sub: sub
+            stream: stream
+            consumer: info.name
+            consumer_info: info
+            client: this.client
+        }
+    }
+
+    fn api_request(subject: String, payload: local &[u8], timeout_ms: uint (0)) json.Value !Error {
+        let wait = timeout_ms > 0 ? timeout_ms : this.timeout_ms
+        let reply = this.client.request_bytes(subject, payload, wait) !>
+        let doc = json.decode(reply.payload) ! {
+            throw .protocol("Invalid JSON in JetStream API response from '%{subject}': %{E.message}")
+        }
+        this.check_api_error(doc) !>
+        return doc
+    }
+
+    fn check_api_error(doc: json.Value) !Error {
+        let err_val = doc["error"]
+        if err_val.is_object {
+            let api_err = err_val.to_type[JsApiError]() ! JsApiError {
+                code: err_val["code"].int > 0 ? err_val["code"].int.to(uint) : 0
+                err_code: err_val["err_code"].int > 0 ? err_val["err_code"].int.to(uint) : 0
+                description: err_val["description"].string
+            }
+            this.last_api_error = api_err
+            throw .server("JetStream error (%{api_err.code}/%{api_err.err_code}): %{api_err.description}")
+        }
+    }
+}
+
+//
+// Internal JetStream wire payloads and zero-alloc metadata parser
+//
+
+class JsPurgeRequest {
+    filter: String ("") `omitempty`
+    seq: uint (0) `omitempty`
+    keep: uint (0) `omitempty`
+}
+
+class JsPurgeResponse {
+    success: bool (false)
+    purged: uint (0)
+}
+
+class JsListRequest {
+    offset: uint (0) `omitempty`
+    subject: String ("") `omitempty`
+}
+
+class JsStreamListResponse {
+    total: uint (0)
+    offset: uint (0)
+    limit: uint (0)
+    streams: Array[StreamInfo] (.{})
+}
+
+class JsStreamNamesResponse {
+    total: uint (0)
+    offset: uint (0)
+    limit: uint (0)
+    streams: Array[String] (.{})
+}
+
+class JsConsumerListResponse {
+    total: uint (0)
+    offset: uint (0)
+    limit: uint (0)
+    consumers: Array[ConsumerInfo] (.{})
+}
+
+class JsCreateConsumerRequest {
+    stream_name: String
+    config: ConsumerConfig
+}
+
+class JsMsgGetRequest {
+    seq: uint (0) `omitempty`
+    last_by_subj: String ("") `omitempty`
+}
+
+class JsMsgDeleteRequest {
+    seq: uint
+    no_erase: bool (false) `omitempty`
+}
+
+class JsStoredMessageWire {
+    subject: String ("")
+    seq: uint (0)
+    data: String ("")
+    hdrs: String ("")
+    time: String ("")
+}
+
+fn decode_stored_message(doc: json.Value) JsStoredMessage !Error {
+    let msg_val = doc["message"]
+    if !msg_val.is_object {
+        throw .protocol("Missing 'message' object in JetStream msg.get response")
+    }
+    let wire = msg_val.to_type[JsStoredMessageWire]() ! {
+        throw .protocol("Invalid stored message payload in JetStream response")
+    }
+    let raw_data = ""
+    if wire.data.length > 0 {
+        raw_data = crypto.base64_decode(wire.data) ! {
+            throw .protocol("Invalid base64 data in JetStream stored message")
+        }
+    }
+    let parsed_hdrs = ParsedHeaders {}
+    if wire.hdrs.length > 0 {
+        let raw_hdrs = crypto.base64_decode(wire.hdrs) ! {
+            throw .protocol("Invalid base64 headers in JetStream stored message")
+        }
+        parsed_hdrs = parse_headers_bytes(raw_hdrs) !>
+    }
+    return JsStoredMessage {
+        subject: wire.subject
+        seq: wire.seq
+        data: raw_data
+        headers: parsed_hdrs.headers
+        all_headers: parsed_hdrs.all_headers
+        time: wire.time
+    }
+}
+
+/// Parses JetStream ACK reply metadata (`$JS.ACK.*`) in a single pass.
+///
+/// Supports both v1 (9-token) and v2 (11/12-token with domain and account hash) reply formats.
++ fn parse_js_metadata(reply: local &[u8]) JsMetadata !Error {
+    let starts: [uint x 13] = .{ 0... }
+    let lens: [uint x 13] = .{ 0... }
+    let count: uint = 0
+    let pos: uint = 0
+    let len = reply.length
+    while pos <= len {
+        let start = pos
+        while pos < len && reply[pos] != '.' : pos++
+        if count >= 13 {
+            throw .protocol("Invalid JetStream ACK subject: too many tokens")
+        }
+        starts[count] = start
+        lens[count] = pos - start
+        count++
+        if pos >= len : break
+        pos++
+    }
+
+    if count < 9 || !reply.equals_at(starts[0], lens[0], "$JS") || !reply.equals_at(starts[1], lens[1], "ACK") {
+        throw .protocol("Not a valid JetStream ACK reply subject")
+    }
+
+    let domain = ""
+    let base: uint = 2
+    if count >= 11 {
+        if !(lens[2] == 1 && reply[starts[2]] == '_') {
+            domain = reply.view(starts[2], lens[2]).to_string()
+        }
+        base = 4
+    } else if count != 9 {
+        throw .protocol("Unexpected JetStream ACK token count %{count}")
+    }
+
+    let stream = reply.view(starts[base], lens[base]).to_string()
+    let consumer = reply.view(starts[base + 1], lens[base + 1]).to_string()
+    let num_delivered = reply.view(starts[base + 2], lens[base + 2]).to_uint() ! {
+        throw .protocol("Invalid JetStream num_delivered in ACK subject")
+    }
+    let stream_seq = reply.view(starts[base + 3], lens[base + 3]).to_uint() ! {
+        throw .protocol("Invalid JetStream stream_seq in ACK subject")
+    }
+    let consumer_seq = reply.view(starts[base + 4], lens[base + 4]).to_uint() ! {
+        throw .protocol("Invalid JetStream consumer_seq in ACK subject")
+    }
+    let timestamp_ns = reply.view(starts[base + 5], lens[base + 5]).to_uint() ! {
+        throw .protocol("Invalid JetStream timestamp in ACK subject")
+    }
+    let num_pending = reply.view(starts[base + 6], lens[base + 6]).to_uint() ! {
+        throw .protocol("Invalid JetStream num_pending in ACK subject")
+    }
+
+    return JsMetadata {
+        stream: stream
+        consumer: consumer
+        num_delivered: num_delivered
+        stream_seq: stream_seq
+        consumer_seq: consumer_seq
+        timestamp_ns: timestamp_ns
+        num_pending: num_pending
+        domain: domain
+    }
+}
+
+fn validate_js_name(kind: String, name: local &[u8]) !Error {
+    if name.length == 0 {
+        throw .invalid_subject("JetStream %{kind} name cannot be empty")
+    }
+    let i: uint = 0
+    while i < name.length {
+        let ch = name[i]
+        if ch < 0x21 || ch == 0x7F || ch == '.' || ch == '*' || ch == '>' {
+            throw .invalid_subject("Invalid JetStream %{kind} name")
+        }
+        i++
+    }
+}
+
+fn trim_trailing_dot(s: String) String {
+    let end = s.length
+    while end > 0 && s[end - 1] == '.' : end--
+    if end == s.length : return s
+    return s.range(0, end)
+}

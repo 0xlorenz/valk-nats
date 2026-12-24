@@ -64,7 +64,9 @@ class PongEntry {
     - inbox_waiters: Map[InboxWaiter] (.{})
     - drain_done: ?sync.Channel[bool] (null)
     - server_endpoints: Array[ServerEndpoint] (.{})
+    - discovered_urls: Array[String] (.{})
     - server_idx: uint (0)
+    - reconnect_buf: ByteBuffer (.new(0))
     - last_err_val: ?Error (null)
     - closed_cb_fired: bool (false)
     - stat_in_msgs: uint (0)
@@ -166,7 +168,7 @@ class PongEntry {
                 continue
             }
 
-            client.merge_connect_urls(client.info.connect_urls)
+            let discovered = client.merge_connect_urls(client.info.connect_urls)
 
             // Background reader waits indefinitely for incoming frames; writes keep the configured timeout.
             sock.set_timeouts(0, config.timeout_ms)
@@ -175,11 +177,42 @@ class PongEntry {
             if config.ping_interval_ms > 0 {
                 co client.ping_loop(conn_cancel)
             }
+            if discovered {
+                let dcb = config.on_discovered_servers
+                if isset(dcb) : dcb(client)
+            }
             return client
         }
 
         let err = last_err ?? Error.connect("Failed to connect to any NATS server")
         throw err
+    }
+
+    /// Returns true when the client has an active connection (not closed, draining, or reconnecting).
+    + fn is_connected() bool {
+        return !this.closed && !this.reconnecting && !this.draining
+    }
+
+    /// Returns the number of outgoing publish bytes currently buffered while reconnecting.
+    + fn buffered() uint {
+        return this.reconnect_buf.length
+    }
+
+    /// Returns all known NATS server URLs in the client's connection pool (seed + discovered).
+    + fn servers() Array[String] {
+        let out = Array[String]{}
+        each this.server_endpoints as ep : out.append(ep.url)
+        return out
+    }
+
+    /// Returns server URLs dynamically discovered via `INFO.connect_urls`.
+    + fn discovered_servers() Array[String] {
+        return this.discovered_urls.clone()
+    }
+
+    /// Returns a JetStream context bound to this client.
+    + fn jetstream(options: ?JsOptions (null)) JetStream {
+        return JetStream.new(this, options)
     }
 
     /// Returns a snapshot of runtime traffic and lifecycle counters for this client.
@@ -214,7 +247,7 @@ class PongEntry {
             this.shrink_write_buffers()
             this.write_sem.release()
         }
-        this.check_writable() !>
+        if this.closed : throw .closed("The NATS client is closed")
 
         let sent_bytes = payload.length
         this.write_buf.clear()
@@ -237,7 +270,7 @@ class PongEntry {
             write_pub_frame_into(this.write_buf, subject, reply, payload)
         }
 
-        this.write_socket_locked(this.write_buf) !>
+        this.write_or_buffer_pub_locked(this.write_buf) !>
         this.stat_out_msgs++
         this.stat_out_bytes += sent_bytes
     }
@@ -259,7 +292,7 @@ class PongEntry {
             this.shrink_write_buffers()
             this.write_sem.release()
         }
-        this.check_writable() !>
+        if this.closed : throw .closed("The NATS client is closed")
 
         this.hdr_buf.clear()
         encode_multi_headers_into(headers.entries, this.hdr_buf) !>
@@ -272,7 +305,7 @@ class PongEntry {
         }
         this.write_buf.clear()
         write_hpub_frame_into(this.write_buf, subject, reply, this.hdr_buf, payload)
-        this.write_socket_locked(this.write_buf) !>
+        this.write_or_buffer_pub_locked(this.write_buf) !>
         this.stat_out_msgs++
         this.stat_out_bytes += total_bytes
     }
@@ -306,9 +339,9 @@ class PongEntry {
 
         this.acquire_write() !>
         defer this.write_sem.release()
-        this.check_writable() !>
+        if this.closed : throw .closed("The NATS client is closed")
 
-        this.write_socket_locked(batch.buf) !>
+        this.write_or_buffer_pub_locked(batch.buf) !>
         this.stat_out_msgs += batch.frame_count
         this.stat_out_bytes += batch.total_payload_bytes
     }
@@ -347,11 +380,13 @@ class PongEntry {
             this.shrink_write_buffers()
             this.write_sem.release()
         }
-        this.check_writable() ! {
+        if this.closed || this.draining {
             this.subs.remove(sid)
             sub.close_immediate()
-            throw E
+            throw .closed("The NATS client is closed")
         }
+        // While reconnecting, keep the subscription registered so reconnect sends SUB automatically
+        if this.reconnecting : return sub
 
         this.write_buf.clear()
         this.write_buf.write("SUB ")
@@ -382,104 +417,25 @@ class PongEntry {
 
     /// Zero-copy variant of `request` accepting a raw byte slice `payload`.
     + fn request_bytes(subject: String, payload: local &[u8], timeout_ms: uint (5000), headers: ?Map[String] (null), cancel: ?sync.CancelToken (null)) Message !Error {
-        if this.closed || this.draining : throw .closed("The NATS client is closed")
-        if isset(cancel) && cancel.is_cancelled() {
-            throw .closed("Request to '%{subject}' was cancelled")
-        }
-        if !is_valid_subject(subject) {
-            throw .invalid_subject("Invalid request subject '%{subject}'")
-        }
+        return this.request_internal(subject, payload, headers, null, timeout_ms, cancel) !>
+    }
 
-        this.ensure_inbox() !>
-
-        this.inbox_seq++
-        let reply = this.inbox_prefix + "." + this.inbox_seq
-        let ready = sync.Channel[bool].new(1) ! {
-            throw .connect("Failed to create request channel")
-        }
-        let waiter = InboxWaiter { ready: ready, max_replies: 1 }
-        this.inbox_waiters.set(reply, waiter)
-
-        this.publish_bytes(subject, payload, reply, headers) ! {
-            this.inbox_waiters.remove(reply)
-            throw E
-        }
-
-        waiter.ready.recv(timeout_ms, cancel) ! {
-            this.inbox_waiters.remove(reply)
-            if E is .timeout {
-                throw .timeout("Request to '%{subject}' timed out after %{timeout_ms}ms")
-            }
-            if E is .cancelled {
-                throw .closed("Request to '%{subject}' was cancelled")
-            }
-            throw .closed("Connection closed while waiting for reply to '%{subject}'")
-        }
-        this.inbox_waiters.remove(reply)
-
-        let msg = waiter.msgs.pop_front() ! throw .closed("Connection closed while waiting for reply to '%{subject}'")
-        if msg.status == "503" {
-            throw .server("No responders available for '%{subject}'")
-        }
-        return msg
+    /// Sends a request with multi-value NATS/1.0 `headers` and waits up to `timeout_ms` for a single reply.
+    + fn request_with_headers(subject: String, payload: local &[u8], headers: Headers, timeout_ms: uint (5000), cancel: ?sync.CancelToken (null)) Message !Error {
+        return this.request_internal(subject, payload, null, headers, timeout_ms, cancel) !>
     }
 
     /// Sends `msg` as a request (ignoring `msg.reply` and assigning an internal inbox reply)
     /// and waits up to `timeout_ms` for a single reply message.
     + fn request_msg(msg: Message, timeout_ms: uint (5000), cancel: ?sync.CancelToken (null)) Message !Error {
-        if this.closed || this.draining : throw .closed("The NATS client is closed")
-        if isset(cancel) && cancel.is_cancelled() {
-            throw .closed("Request to '%{msg.subject}' was cancelled")
-        }
-        if !is_valid_subject(msg.subject) {
-            throw .invalid_subject("Invalid request subject '%{msg.subject}'")
-        }
-
-        this.ensure_inbox() !>
-
-        this.inbox_seq++
-        let reply = this.inbox_prefix + "." + this.inbox_seq
-        let ready = sync.Channel[bool].new(1) ! {
-            throw .connect("Failed to create request channel")
-        }
-        let waiter = InboxWaiter { ready: ready, max_replies: 1 }
-        this.inbox_waiters.set(reply, waiter)
-
         if msg.all_headers.length > 0 {
             let h = Headers { entries: msg.all_headers }
-            this.publish_with_headers(msg.subject, msg.payload, h, reply) ! {
-                this.inbox_waiters.remove(reply)
-                throw E
-            }
-        } else if msg.headers.length > 0 {
-            this.publish_bytes(msg.subject, msg.payload, reply, msg.headers) ! {
-                this.inbox_waiters.remove(reply)
-                throw E
-            }
-        } else {
-            this.publish_bytes(msg.subject, msg.payload, reply) ! {
-                this.inbox_waiters.remove(reply)
-                throw E
-            }
+            return this.request_internal(msg.subject, msg.payload, null, h, timeout_ms, cancel) !>
         }
-
-        waiter.ready.recv(timeout_ms, cancel) ! {
-            this.inbox_waiters.remove(reply)
-            if E is .timeout {
-                throw .timeout("Request to '%{msg.subject}' timed out after %{timeout_ms}ms")
-            }
-            if E is .cancelled {
-                throw .closed("Request to '%{msg.subject}' was cancelled")
-            }
-            throw .closed("Connection closed while waiting for reply to '%{msg.subject}'")
+        if msg.headers.length > 0 {
+            return this.request_internal(msg.subject, msg.payload, msg.headers, null, timeout_ms, cancel) !>
         }
-        this.inbox_waiters.remove(reply)
-
-        let reply_msg = waiter.msgs.pop_front() ! throw .closed("Connection closed while waiting for reply to '%{msg.subject}'")
-        if reply_msg.status == "503" {
-            throw .server("No responders available for '%{msg.subject}'")
-        }
-        return reply_msg
+        return this.request_internal(msg.subject, msg.payload, null, null, timeout_ms, cancel) !>
     }
 
     /// Scatter-gather request: publishes `payload` to `subject` and collects up to `max_replies`
@@ -494,65 +450,25 @@ class PongEntry {
 
     /// Zero-copy variant of `request_many` accepting a raw byte slice `payload`.
     + fn request_many_bytes(subject: String, payload: local &[u8], max_replies: uint, timeout_ms: uint (5000), headers: ?Map[String] (null), cancel: ?sync.CancelToken (null)) Array[Message] !Error {
-        if this.closed || this.draining : throw .closed("The NATS client is closed")
-        if isset(cancel) && cancel.is_cancelled() {
-            throw .closed("Scatter-gather request to '%{subject}' was cancelled")
-        }
-        if !is_valid_subject(subject) {
-            throw .invalid_subject("Invalid request subject '%{subject}'")
-        }
+        return this.request_many_internal(subject, payload, headers, null, max_replies, timeout_ms, cancel) !>
+    }
 
-        this.ensure_inbox() !>
+    /// Scatter-gather request with multi-value NATS/1.0 `headers`.
+    + fn request_many_with_headers(subject: String, payload: local &[u8], headers: Headers, max_replies: uint, timeout_ms: uint (5000), cancel: ?sync.CancelToken (null)) Array[Message] !Error {
+        return this.request_many_internal(subject, payload, null, headers, max_replies, timeout_ms, cancel) !>
+    }
 
-        this.inbox_seq++
-        let reply = this.inbox_prefix + "." + this.inbox_seq
-        let ready = sync.Channel[bool].new() ! {
-            throw .connect("Failed to create request channel")
-        }
-        let waiter = InboxWaiter { ready: ready, max_replies: max_replies }
-        this.inbox_waiters.set(reply, waiter)
-        defer this.inbox_waiters.remove(reply)
+    /// Measures round-trip latency to the NATS server in milliseconds via `PING`/`PONG`.
+    + fn rtt(timeout_ms: uint (5000), cancel: ?sync.CancelToken (null)) uint !Error {
+        let us = this.rtt_us(timeout_ms, cancel) !>
+        return us / 1000
+    }
 
-        this.publish_bytes(subject, payload, reply, headers) !>
-
-        let results = Array[Message]{}
-        let deadline = compute_deadline_ms(timeout_ms)
-        while max_replies == 0 || results.length < max_replies {
-            let remaining: uint = 0
-            if deadline > 0 {
-                let now = time.mono_ms()
-                if now >= deadline : break
-                remaining = deadline - now
-            }
-            waiter.ready.recv(remaining, cancel) ! {
-                if E is .timeout : break
-                if E is .cancelled {
-                    throw .closed("Scatter-gather request to '%{subject}' was cancelled")
-                }
-                // Channel closed: drain any buffered replies first
-                while max_replies == 0 || results.length < max_replies {
-                    let m = waiter.msgs.pop_front() ! break
-                    if m.status == "503" {
-                        if results.length == 0 : throw .server("No responders available for '%{subject}'")
-                        break
-                    }
-                    results.append(m)
-                }
-                if this.closed && results.length == 0 {
-                    throw .closed("Connection closed while waiting for replies to '%{subject}'")
-                }
-                return results
-            }
-            let msg = waiter.msgs.pop_front() ! continue
-            if msg.status == "503" {
-                if results.length == 0 {
-                    throw .server("No responders available for '%{subject}'")
-                }
-                break
-            }
-            results.append(msg)
-        }
-        return results
+    /// Measures round-trip latency to the NATS server in microseconds via `PING`/`PONG`.
+    + fn rtt_us(timeout_ms: uint (5000), cancel: ?sync.CancelToken (null)) uint !Error {
+        let start = time.mono_us()
+        this.flush(timeout_ms, cancel) !>
+        return time.mono_us() - start
     }
 
     /// Sends a `PING` to the server and waits for the matching `PONG` round-trip.
@@ -701,6 +617,7 @@ class PongEntry {
             sub.close_immediate()
         }
         this.subs.clear()
+        this.reconnect_buf.clear()
         this.close_all_waiters()
         this.close_cancel.cancel()
         this.con.close() _
@@ -708,8 +625,124 @@ class PongEntry {
     }
 
     //
-    // Internal subscription helpers
+    // Internal request and subscription helpers
     //
+
+    fn request_internal(subject: String, payload: local &[u8], headers: ?Map[String], multi_headers: ?Headers, timeout_ms: uint, cancel: ?sync.CancelToken) Message !Error {
+        if this.closed || this.draining : throw .closed("The NATS client is closed")
+        if isset(cancel) && cancel.is_cancelled() {
+            throw .closed("Request to '%{subject}' was cancelled")
+        }
+        if !is_valid_subject(subject) {
+            throw .invalid_subject("Invalid request subject '%{subject}'")
+        }
+
+        this.ensure_inbox() !>
+
+        this.inbox_seq++
+        let reply = this.inbox_prefix + "." + this.inbox_seq
+        let ready = sync.Channel[bool].new(1) ! {
+            throw .connect("Failed to create request channel")
+        }
+        let waiter = InboxWaiter { ready: ready, max_replies: 1 }
+        this.inbox_waiters.set(reply, waiter)
+
+        if isset(multi_headers) {
+            this.publish_with_headers(subject, payload, multi_headers, reply) ! {
+                this.inbox_waiters.remove(reply)
+                throw E
+            }
+        } else {
+            this.publish_bytes(subject, payload, reply, headers) ! {
+                this.inbox_waiters.remove(reply)
+                throw E
+            }
+        }
+
+        waiter.ready.recv(timeout_ms, cancel) ! {
+            this.inbox_waiters.remove(reply)
+            if E is .timeout {
+                throw .timeout("Request to '%{subject}' timed out after %{timeout_ms}ms")
+            }
+            if E is .cancelled {
+                throw .closed("Request to '%{subject}' was cancelled")
+            }
+            throw .closed("Connection closed while waiting for reply to '%{subject}'")
+        }
+        this.inbox_waiters.remove(reply)
+
+        let msg = waiter.msgs.pop_front() ! throw .closed("Connection closed while waiting for reply to '%{subject}'")
+        if msg.status == "503" {
+            throw .server("No responders available for '%{subject}'")
+        }
+        return msg
+    }
+
+    fn request_many_internal(subject: String, payload: local &[u8], headers: ?Map[String], multi_headers: ?Headers, max_replies: uint, timeout_ms: uint, cancel: ?sync.CancelToken) Array[Message] !Error {
+        if this.closed || this.draining : throw .closed("The NATS client is closed")
+        if isset(cancel) && cancel.is_cancelled() {
+            throw .closed("Scatter-gather request to '%{subject}' was cancelled")
+        }
+        if !is_valid_subject(subject) {
+            throw .invalid_subject("Invalid request subject '%{subject}'")
+        }
+
+        this.ensure_inbox() !>
+
+        this.inbox_seq++
+        let reply = this.inbox_prefix + "." + this.inbox_seq
+        let ready = sync.Channel[bool].new() ! {
+            throw .connect("Failed to create request channel")
+        }
+        let waiter = InboxWaiter { ready: ready, max_replies: max_replies }
+        this.inbox_waiters.set(reply, waiter)
+        defer this.inbox_waiters.remove(reply)
+
+        if isset(multi_headers) {
+            this.publish_with_headers(subject, payload, multi_headers, reply) !>
+        } else {
+            this.publish_bytes(subject, payload, reply, headers) !>
+        }
+
+        let results = Array[Message]{}
+        let deadline = compute_deadline_ms(timeout_ms)
+        while max_replies == 0 || results.length < max_replies {
+            let remaining: uint = 0
+            if deadline > 0 {
+                let now = time.mono_ms()
+                if now >= deadline : break
+                remaining = deadline - now
+            }
+            waiter.ready.recv(remaining, cancel) ! {
+                if E is .timeout : break
+                if E is .cancelled {
+                    throw .closed("Scatter-gather request to '%{subject}' was cancelled")
+                }
+                // Channel closed: drain any buffered replies first
+                while max_replies == 0 || results.length < max_replies {
+                    let m = waiter.msgs.pop_front() ! break
+                    if m.status == "503" {
+                        if results.length == 0 : throw .server("No responders available for '%{subject}'")
+                        break
+                    }
+                    results.append(m)
+                }
+                if this.closed && results.length == 0 {
+                    throw .closed("Connection closed while waiting for replies to '%{subject}'")
+                }
+                return results
+            }
+            let msg = waiter.msgs.pop_front() ! continue
+            if msg.status == "503" {
+                if results.length == 0 {
+                    throw .server("No responders available for '%{subject}'")
+                }
+                break
+            }
+            results.append(msg)
+        }
+        return results
+    }
 
     fn unsubscribe_sub(sub: Subscription, max_msgs: uint) !Error {
         if sub.closed : return
@@ -735,9 +768,18 @@ class PongEntry {
             this.shrink_write_buffers()
             this.write_sem.release()
         }
-        this.check_writable() ! {
+        if this.closed {
             if max_msgs > 0 && !already_reached : sub.update_max_msgs(prev_max)
-            throw E
+            throw .closed("The NATS client is closed")
+        }
+        if this.reconnecting {
+            if max_msgs == 0 {
+                this.subs.remove(sub.sid)
+                sub.close_immediate()
+            } else {
+                if sub.set_max_msgs(max_msgs) : this.subs.remove(sub.sid)
+            }
+            return
         }
 
         this.write_buf.clear()
@@ -1027,7 +1069,11 @@ class PongEntry {
                 }
                 let was_ldm = this.info.ldm
                 this.info = updated
-                this.merge_connect_urls(updated.connect_urls)
+                let discovered = this.merge_connect_urls(updated.connect_urls)
+                if discovered {
+                    let dcb = this.config.on_discovered_servers
+                    if isset(dcb) : dcb(this)
+                }
                 if updated.ldm && !was_ldm {
                     let cb = this.config.on_lame_duck
                     if isset(cb) : cb(this)
@@ -1090,6 +1136,8 @@ class PongEntry {
         this.reconnecting = true
         let attempts: int = 0
         let max_attempts = this.config.max_reconnects
+        let wait_ms = this.config.reconnect_wait_ms
+        let max_wait = this.config.reconnect_max_wait_ms
 
         while !this.closed && (max_attempts < 0 || attempts < max_attempts) {
             attempts++
@@ -1098,7 +1146,8 @@ class PongEntry {
             let ep = this.server_endpoints.get(this.server_idx) ! break
 
             let sock = net.tcp_client(ep.host, ep.port, this.config.timeout_ms) ! {
-                if this.wait_reconnect_delay() : break
+                if this.wait_reconnect_delay(wait_ms) : break
+                wait_ms = next_backoff_ms(wait_ms, max_wait)
                 continue
             }
             sock.set_timeouts(this.config.timeout_ms, this.config.timeout_ms)
@@ -1108,7 +1157,7 @@ class PongEntry {
                 break
             }
 
-            // Acquire write_sem for handshake + re-subscribe swap
+            // Acquire write_sem for handshake + re-subscribe + pending publish flush
             this.write_sem.acquire(this.config.timeout_ms, this.close_cancel) ! {
                 sock.close() _
                 break
@@ -1134,7 +1183,8 @@ class PongEntry {
             if !ok {
                 this.write_sem.release()
                 sock.close() _
-                if this.wait_reconnect_delay() : break
+                if this.wait_reconnect_delay(wait_ms) : break
+                wait_ms = next_backoff_ms(wait_ms, max_wait)
                 continue
             }
 
@@ -1145,12 +1195,31 @@ class PongEntry {
             if !ok {
                 this.write_sem.release()
                 sock.close() _
-                if this.wait_reconnect_delay() : break
+                if this.wait_reconnect_delay(wait_ms) : break
+                wait_ms = next_backoff_ms(wait_ms, max_wait)
                 continue
             }
 
+            // Flush any publishes buffered while reconnecting
+            if this.reconnect_buf.length > 0 {
+                this.write_socket_locked(this.reconnect_buf) ! {
+                    ok = false
+                }
+                if !ok {
+                    this.write_sem.release()
+                    sock.close() _
+                    if this.wait_reconnect_delay(wait_ms) : break
+                    wait_ms = next_backoff_ms(wait_ms, max_wait)
+                    continue
+                }
+                this.reconnect_buf.clear()
+                if this.reconnect_buf.size > SHRINK_WRITE_THRESHOLD {
+                    this.reconnect_buf = ByteBuffer.new(0)
+                }
+            }
+
             this.connected_url = ep.url
-            this.merge_connect_urls(this.info.connect_urls)
+            let discovered = this.merge_connect_urls(this.info.connect_urls)
             sock.set_timeouts(0, this.config.timeout_ms)
             sock.set_cancel(new_cancel)
             this.reconnecting = false
@@ -1159,6 +1228,10 @@ class PongEntry {
 
             if this.config.ping_interval_ms > 0 {
                 co this.ping_loop(new_cancel)
+            }
+            if discovered {
+                let dcb = this.config.on_discovered_servers
+                if isset(dcb) : dcb(this)
             }
             let rec_cb = this.config.on_reconnect
             if isset(rec_cb) : rec_cb(this)
@@ -1170,10 +1243,15 @@ class PongEntry {
         return false
     }
 
-    fn wait_reconnect_delay() bool {
+    fn wait_reconnect_delay(base_ms: uint) bool {
         if this.closed : return true
-        if this.config.reconnect_wait_ms == 0 : return false
-        return this.close_cancel.wait(this.config.reconnect_wait_ms)
+        if base_ms == 0 : return false
+        let delay = base_ms
+        if this.config.reconnect_jitter_ms > 0 {
+            let jitter = random.below(this.config.reconnect_jitter_ms + 1)
+            if jitter <= uint.$max - delay : delay += jitter
+        }
+        return this.close_cancel.wait(delay)
     }
 
     fn resubscribe_all_locked() !Error {
@@ -1223,12 +1301,17 @@ class PongEntry {
         this.shrink_write_buffers()
     }
 
-    fn merge_connect_urls(urls: Array[String]) {
+    fn merge_connect_urls(urls: Array[String]) bool {
         let default_tls = isset(this.config.tls)
+        let added = false
         each urls as raw {
             let ep = parse_server_endpoint(raw, default_tls) ! continue
-            add_unique_endpoint(this.server_endpoints, ep)
+            if add_unique_endpoint(this.server_endpoints, ep) {
+                this.discovered_urls.append(ep.url)
+                added = true
+            }
         }
+        return added
     }
 
     fn dispatch_message(msg: Message) {
@@ -1263,6 +1346,7 @@ class PongEntry {
         // Finish subscriptions without dropping already-received messages
         each this.subs as sub : sub.finish()
         this.subs.clear()
+        this.reconnect_buf.clear()
         this.close_all_waiters()
         this.close_cancel.cancel()
         this.con.close() _
@@ -1436,6 +1520,22 @@ class PongEntry {
         if this.reconnecting : throw .connect("The NATS client is currently reconnecting")
     }
 
+    fn write_or_buffer_pub_locked(data: local &[u8]) !Error {
+        if this.closed : throw .closed("The NATS client is closed")
+        if this.reconnecting {
+            let limit = this.config.reconnect_buf_size
+            if limit == 0 {
+                throw .connect("The NATS client is currently reconnecting")
+            }
+            if data.length > limit || this.reconnect_buf.length > limit - data.length {
+                throw .protocol("Reconnect buffer limit (%{limit} bytes) exceeded")
+            }
+            this.reconnect_buf.write(data)
+            return
+        }
+        this.write_socket_locked(data) !>
+    }
+
     fn write_pong() !Error {
         this.acquire_write() !>
         defer this.write_sem.release()
@@ -1554,11 +1654,18 @@ fn compute_deadline_ms(timeout_ms: uint) uint {
     return now + timeout_ms
 }
 
-fn add_unique_endpoint(list: Array[ServerEndpoint], ep: ServerEndpoint) {
+fn next_backoff_ms(current_ms: uint, max_ms: uint) uint {
+    if max_ms == 0 || current_ms == 0 || current_ms >= max_ms : return current_ms
+    if current_ms > max_ms / 2 : return max_ms
+    return current_ms * 2
+}
+
+fn add_unique_endpoint(list: Array[ServerEndpoint], ep: ServerEndpoint) bool {
     each list as item {
-        if item.url == ep.url : return
+        if item.url == ep.url : return false
     }
     list.append(ep)
+    return true
 }
 
 fn shuffle_endpoints(list: Array[ServerEndpoint]) {

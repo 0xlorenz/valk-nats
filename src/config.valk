@@ -96,6 +96,12 @@ use valk.url
     + max_reconnects: int (60)
     /// Delay in milliseconds between reconnect attempts.
     + reconnect_wait_ms: uint (2000)
+    /// Maximum backoff delay in milliseconds between reconnect attempts (`0` keeps a fixed `reconnect_wait_ms`).
+    + reconnect_max_wait_ms: uint (0)
+    /// Maximum random jitter in milliseconds added to each reconnect wait (`0` disables jitter).
+    + reconnect_jitter_ms: uint (100)
+    /// Maximum pending publish bytes buffered while reconnecting (`0` disables buffering and fails immediately).
+    + reconnect_buf_size: uint (8388608)
     /// Randomize the order of multiple servers in the connection pool.
     + randomize_servers: bool (true)
     /// TLS settings, or null for a plain connection (still upgraded if server sets `tls_required`).
@@ -104,6 +110,8 @@ use valk.url
     + on_disconnect: ?fn(Client, String)() (null)
     /// Called after an automatic reconnection succeeds and subscriptions have been restored.
     + on_reconnect: ?fn(Client)() (null)
+    /// Called when new cluster servers are discovered from `INFO.connect_urls`.
+    + on_discovered_servers: ?fn(Client)() (null)
     /// Called on asynchronous server `-ERR` messages or slow-consumer message drops.
     + on_error: ?fn(Client, Error)() (null)
     /// Called when the server signals Lame Duck Mode (`ldm: true`) in an `INFO` frame.

@@ -1,20 +1,22 @@
 use valk.crypto
 
 /// Returns whether `subject` is a valid NATS publish subject (no spaces, control bytes, empty tokens, or wildcards).
-+ fn is_valid_subject(subject: String) bool {
++ fn is_valid_subject(subject: local &[u8]) bool {
     return check_subject(subject, false)
 }
 
 /// Returns whether `subject` is a valid NATS subscription subject (allows `*` and trailing `>` wildcards).
-+ fn is_valid_sub_subject(subject: String) bool {
++ fn is_valid_sub_subject(subject: local &[u8]) bool {
     return check_subject(subject, true)
 }
 
 /// Returns whether `queue` is a valid NATS queue group name (non-empty and free of whitespace/control bytes).
-+ fn is_valid_queue(queue: String) bool {
++ fn is_valid_queue(queue: local &[u8]) bool {
     if queue.length == 0 : return false
-    each queue as ch {
-        if is_invalid_token_byte(ch) : return false
+    let i: uint = 0
+    while i < queue.length {
+        if is_invalid_token_byte(queue[i]) : return false
+        i++
     }
     return true
 }
@@ -22,7 +24,7 @@ use valk.crypto
 /// Returns whether a NATS subscription `pattern` (supporting `*` and `>`) matches `subject`.
 ///
 /// Performs a single-pass zero-allocation byte comparison.
-+ fn match_subject(pattern: String, subject: String) bool {
++ fn match_subject(pattern: local &[u8], subject: local &[u8]) bool {
     if !is_valid_sub_subject(pattern) || !is_valid_subject(subject) : return false
     let plen = pattern.length
     let slen = subject.length
@@ -64,7 +66,7 @@ use valk.crypto
     return safe_prefix + "." + crypto.hex_encode(crypto.random_bytes(16))
 }
 
-fn check_subject(subject: String, allow_wildcards: bool) bool {
+fn check_subject(subject: local &[u8], allow_wildcards: bool) bool {
     let len = subject.length
     if len == 0 : return false
     let token_start: uint = 0

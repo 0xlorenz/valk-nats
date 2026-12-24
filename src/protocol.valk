@@ -2,7 +2,7 @@ use valk.json
 use valk.crypto
 
 value CLIENT_LANG ("valk")
-value CLIENT_VERSION ("0.2.1")
+value CLIENT_VERSION ("0.2.4")
 value HEADER_VERSION ("NATS/1.0")
 
 /// Multi-value NATS/1.0 header container preserving duplicate keys.

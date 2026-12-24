@@ -1,0 +1,869 @@
+use nats
+use valk.json
+use valk.crypto
+use valk.time
+
+class FakeStoredMsg {
+    subject: String
+    seq: uint
+    payload: String
+    hdr_raw: String ("")
+    headers: Map[String] (.{})
+    msg_id: String ("")
+    timestamp_ns: uint
+    time_rfc3339: String ("2026-03-15T10:20:30.123456789Z")
+}
+
+class FakeJsStream {
+    config: nats.StreamConfig
+    next_seq: uint (1)
+    msgs: Array[FakeStoredMsg] (.{})
+    seen_msg_ids: Map[uint] (.{})
+    consumers: Map[FakeJsConsumer] (.{})
+    sub: ?nats.Subscription (null)
+}
+
+class FakeJsConsumer {
+    stream_name: String
+    name: String
+    config: nats.ConsumerConfig
+    next_seq: uint (1)
+    delivered_count: uint (0)
+    redeliver_queue: Deque[FakeStoredMsg] (.{})
+    delivery_counts: HashMap[uint, uint] (.{})
+    ack_count: uint (0)
+    nak_count: uint (0)
+    last_nak_delay_ns: uint (0)
+    wpi_count: uint (0)
+    term_count: uint (0)
+    last_term_reason: String ("")
+}
+
+class FakeJetStream {
+    srv: FakeServer
+    client: nats.Client
+    api_prefix: String ("$JS.API")
+    domain: String ("")
+    streams: Map[FakeJsStream] (.{})
+    api_sub: nats.Subscription
+    ack_sub: nats.Subscription
+    next_ephemeral_id: uint (1)
+    list_page_size: uint (10)
+    inject_pull_heartbeat: bool (false)
+    inject_push_heartbeat: bool (false)
+    stopped: bool (false)
+
+    static fn start(srv: FakeServer, domain: String (""), api_prefix: String ("")) FakeJetStream {
+        let client = nats.Client.connect(srv.url()) ! panic("FakeJetStream connect failed: %{E.message}")
+        let prefix = "$JS.API"
+        if api_prefix.length > 0 : prefix = api_prefix
+        else if domain.length > 0 : prefix = "$JS." + domain + ".API"
+
+        let api_sub = client.subscribe(prefix + ".>") ! panic("FakeJetStream api sub failed")
+        let ack_sub = client.subscribe("$JS.ACK.>") ! panic("FakeJetStream ack sub failed")
+        client.flush() ! panic("FakeJetStream flush failed")
+
+        let js = FakeJetStream {
+            srv: srv
+            client: client
+            api_prefix: prefix
+            domain: domain
+            api_sub: api_sub
+            ack_sub: ack_sub
+        }
+        co js.api_loop()
+        co js.ack_loop()
+        return js
+    }
+
+    fn stop() {
+        if this.stopped : return
+        this.stopped = true
+        this.client.close()
+    }
+
+    fn api_loop() {
+        while !this.stopped {
+            let msg = this.api_sub.next(0) ! return
+            this.handle_api(msg)
+        }
+    }
+
+    fn ack_loop() {
+        while !this.stopped {
+            let msg = this.ack_sub.next(0) ! return
+            this.handle_ack(msg)
+        }
+    }
+
+    fn handle_ack(msg: nats.Message) {
+        let meta = nats.parse_js_metadata(msg.subject) ! return
+        let stream = this.streams.get(meta.stream) ! return
+        let cons = stream.consumers.get(meta.consumer) ! return
+        let body = msg.payload
+        if body.starts_with("+ACK") {
+            cons.ack_count++
+            if msg.reply.length > 0 : msg.respond("") _
+        } else if body.starts_with("-NAK") {
+            cons.nak_count++
+            if body.length > 5 {
+                let doc = json.decode(body.range(5, body.length - 5)) ! null
+                if isset(doc) && doc["delay"].is_number {
+                    cons.last_nak_delay_ns = doc["delay"].int.to(uint)
+                }
+            }
+            // Re-queue original message for redelivery
+            each stream.msgs as sm {
+                if sm.seq == meta.stream_seq {
+                    cons.redeliver_queue.push_back(sm)
+                    break
+                }
+            }
+        } else if body.starts_with("+WPI") {
+            cons.wpi_count++
+        } else if body.starts_with("+TERM") {
+            cons.term_count++
+            if body.length > 6 : cons.last_term_reason = body.range(6, body.length - 6)
+        }
+    }
+
+    fn handle_api(msg: nats.Message) {
+        let prefix_dot = this.api_prefix + "."
+        if !msg.subject.starts_with(prefix_dot) : return
+        let rel = msg.subject.range(prefix_dot.length, msg.subject.length - prefix_dot.length)
+
+        if rel == "INFO" {
+            let total_consumers: uint = 0
+            let total_bytes: uint = 0
+            each this.streams as st {
+                total_consumers += st.consumers.length
+                each st.msgs as m : total_bytes += m.payload.length
+            }
+            let info = nats.JsAccountInfo {
+                memory: total_bytes
+                storage: total_bytes
+                streams: this.streams.length
+                consumers: total_consumers
+                domain: this.domain
+                limits: nats.JsAccountLimits {
+                    max_memory: 1073741824
+                    max_storage: 10737418240
+                    max_streams: -1
+                    max_consumers: -1
+                    max_ack_pending: 1000
+                }
+            }
+            msg.respond(json.encode(info)) _
+            return
+        }
+
+        if rel.starts_with("STREAM.CREATE.") {
+            let name = rel.range(14, rel.length - 14)
+            let cfg = json.decode_to[nats.StreamConfig](msg.payload) ! {
+                this.respond_err(msg, 400, 10003, "invalid stream config")
+                return
+            }
+            cfg.name = name
+            if this.streams.has(name) {
+                this.respond_err(msg, 400, 10058, "stream name already in use")
+                return
+            }
+            let st = FakeJsStream { config: cfg }
+            this.streams.set(name, st)
+            this.subscribe_stream(st)
+            msg.respond(json.encode(this.make_stream_info(st))) _
+            return
+        }
+
+        if rel.starts_with("STREAM.UPDATE.") {
+            let name = rel.range(14, rel.length - 14)
+            let st = this.streams.get(name) ! {
+                this.respond_err(msg, 404, 10059, "stream not found")
+                return
+            }
+            let cfg = json.decode_to[nats.StreamConfig](msg.payload) ! {
+                this.respond_err(msg, 400, 10003, "invalid stream config")
+                return
+            }
+            cfg.name = name
+            st.config = cfg
+            this.subscribe_stream(st)
+            msg.respond(json.encode(this.make_stream_info(st))) _
+            return
+        }
+
+        if rel.starts_with("STREAM.DELETE.") {
+            let name = rel.range(14, rel.length - 14)
+            let st = this.streams.get(name) ! {
+                this.respond_err(msg, 404, 10059, "stream not found")
+                return
+            }
+            let sub = st.sub
+            if isset(sub) : sub.unsubscribe() _
+            this.streams.remove(name)
+            msg.respond("{\"success\":true}") _
+            return
+        }
+
+        if rel.starts_with("STREAM.INFO.") {
+            let name = rel.range(12, rel.length - 12)
+            let st = this.streams.get(name) ! {
+                this.respond_err(msg, 404, 10059, "stream not found")
+                return
+            }
+            msg.respond(json.encode(this.make_stream_info(st))) _
+            return
+        }
+
+        if rel.starts_with("STREAM.PURGE.") {
+            let name = rel.range(13, rel.length - 13)
+            let st = this.streams.get(name) ! {
+                this.respond_err(msg, 404, 10059, "stream not found")
+                return
+            }
+            let filter = ""
+            let keep: uint = 0
+            if msg.payload.length > 0 {
+                let doc = json.decode(msg.payload) ! null
+                if isset(doc) {
+                    if doc["filter"].is_string : filter = doc["filter"].string
+                    if doc["keep"].is_number : keep = doc["keep"].int.to(uint)
+                }
+            }
+            let kept = Array[FakeStoredMsg]{}
+            let matching = Array[FakeStoredMsg]{}
+            each st.msgs as m {
+                if filter.length == 0 || nats.match_subject(filter, m.subject) {
+                    matching.append(m)
+                } else {
+                    kept.append(m)
+                }
+            }
+            let purge_count = matching.length
+            if keep > 0 && keep < matching.length {
+                purge_count = matching.length - keep
+                let i = purge_count
+                while i < matching.length {
+                    let m = matching.get(i) ! break
+                    kept.append(m)
+                    i++
+                }
+            } else if keep >= matching.length {
+                purge_count = 0
+                each matching as m : kept.append(m)
+            }
+            st.msgs = kept
+            msg.respond("{\"success\":true,\"purged\":" + purge_count + "}") _
+            return
+        }
+
+        if rel == "STREAM.LIST" {
+            let offset: uint = 0
+            let subj_filter = ""
+            if msg.payload.length > 0 {
+                let doc = json.decode(msg.payload) ! null
+                if isset(doc) {
+                    if doc["offset"].is_number : offset = doc["offset"].int.to(uint)
+                    if doc["subject"].is_string : subj_filter = doc["subject"].string
+                }
+            }
+            let all = Array[nats.StreamInfo]{}
+            each this.streams as st {
+                if subj_filter.length > 0 && !stream_matches_subject(st, subj_filter) : continue
+                all.append(this.make_stream_info(st))
+            }
+            let page = Array[nats.StreamInfo]{}
+            let i = offset
+            while i < all.length && page.length < this.list_page_size {
+                let item = all.get(i) ! break
+                page.append(item)
+                i++
+            }
+            let out = ByteBuffer.new(256)
+            out.write("{\"total\":")
+            out.write_uint_ascii(all.length)
+            out.write(",\"offset\":")
+            out.write_uint_ascii(offset)
+            out.write(",\"limit\":")
+            out.write_uint_ascii(this.list_page_size)
+            out.write(",\"streams\":")
+            out.write(json.encode(page))
+            out.write_byte('}')
+            msg.respond(out.into_string()) _
+            return
+        }
+
+        if rel == "STREAM.NAMES" {
+            let offset: uint = 0
+            let subj_filter = ""
+            if msg.payload.length > 0 {
+                let doc = json.decode(msg.payload) ! null
+                if isset(doc) {
+                    if doc["offset"].is_number : offset = doc["offset"].int.to(uint)
+                    if doc["subject"].is_string : subj_filter = doc["subject"].string
+                }
+            }
+            let all = Array[String]{}
+            each this.streams as st, name {
+                if subj_filter.length > 0 && !stream_matches_subject(st, subj_filter) : continue
+                all.append(name)
+            }
+            let page = Array[String]{}
+            let i = offset
+            while i < all.length && page.length < this.list_page_size {
+                let item = all.get(i) ! break
+                page.append(item)
+                i++
+            }
+            let out = ByteBuffer.new(128)
+            out.write("{\"total\":")
+            out.write_uint_ascii(all.length)
+            out.write(",\"offset\":")
+            out.write_uint_ascii(offset)
+            out.write(",\"limit\":")
+            out.write_uint_ascii(this.list_page_size)
+            out.write(",\"streams\":")
+            out.write(json.encode(page))
+            out.write_byte('}')
+            msg.respond(out.into_string()) _
+            return
+        }
+
+        if rel.starts_with("STREAM.MSG.GET.") {
+            let name = rel.range(15, rel.length - 15)
+            let st = this.streams.get(name) ! {
+                this.respond_err(msg, 404, 10059, "stream not found")
+                return
+            }
+            let doc = json.decode(msg.payload) ! {
+                this.respond_err(msg, 400, 10003, "invalid msg.get request")
+                return
+            }
+            let found: ?FakeStoredMsg = null
+            if doc["last_by_subj"].is_string && doc["last_by_subj"].string.length > 0 {
+                let target = doc["last_by_subj"].string
+                each st.msgs as m {
+                    if m.subject == target : found = m
+                }
+            } else if doc["seq"].is_number {
+                let seq = doc["seq"].int.to(uint)
+                each st.msgs as m {
+                    if m.seq == seq {
+                        found = m
+                        break
+                    }
+                }
+            }
+            if !isset(found) {
+                this.respond_err(msg, 404, 10037, "no message found")
+                return
+            }
+            let data_b64 = found.payload.length > 0 ? crypto.base64_encode(found.payload) : ""
+            let hdrs_b64 = found.hdr_raw.length > 0 ? crypto.base64_encode(found.hdr_raw) : ""
+            let resp = ByteBuffer.new(256)
+            resp.write("{\"message\":{\"subject\":")
+            resp.write(json.encode(found.subject))
+            resp.write(",\"seq\":")
+            resp.write_uint_ascii(found.seq)
+            resp.write(",\"data\":")
+            resp.write(json.encode(data_b64))
+            resp.write(",\"hdrs\":")
+            resp.write(json.encode(hdrs_b64))
+            resp.write(",\"time\":")
+            resp.write(json.encode(found.time_rfc3339))
+            resp.write("}}")
+            msg.respond(resp.into_string()) _
+            return
+        }
+
+        if rel.starts_with("STREAM.MSG.DELETE.") {
+            let name = rel.range(18, rel.length - 18)
+            let st = this.streams.get(name) ! {
+                this.respond_err(msg, 404, 10059, "stream not found")
+                return
+            }
+            let doc = json.decode(msg.payload) ! {
+                this.respond_err(msg, 400, 10003, "invalid msg.delete request")
+                return
+            }
+            let seq = doc["seq"].int.to(uint)
+            let idx: uint = 0
+            let removed = false
+            while idx < st.msgs.length {
+                let m = st.msgs.get(idx) ! break
+                if m.seq == seq {
+                    st.msgs.remove(idx)
+                    removed = true
+                    break
+                }
+                idx++
+            }
+            if !removed {
+                this.respond_err(msg, 404, 10037, "no message found")
+                return
+            }
+            msg.respond("{\"success\":true}") _
+            return
+        }
+
+        if rel.starts_with("CONSUMER.DURABLE.CREATE.") || rel.starts_with("CONSUMER.CREATE.") {
+            let doc = json.decode(msg.payload) ! {
+                this.respond_err(msg, 400, 10003, "invalid consumer create request")
+                return
+            }
+            let stream_name = doc["stream_name"].string
+            let st = this.streams.get(stream_name) ! {
+                this.respond_err(msg, 404, 10059, "stream not found")
+                return
+            }
+            let cfg = doc["config"].to_type[nats.ConsumerConfig]() ! {
+                this.respond_err(msg, 400, 10003, "invalid consumer config")
+                return
+            }
+            let cname = cfg.durable_name.length > 0 ? cfg.durable_name : cfg.name
+            if cname.length == 0 {
+                cname = "ephem_" + this.next_ephemeral_id
+                this.next_ephemeral_id++
+            }
+            let cons = FakeJsConsumer {
+                stream_name: stream_name
+                name: cname
+                config: cfg
+            }
+            if cfg.deliver_policy == "by_start_sequence" && cfg.opt_start_seq > 0 {
+                cons.next_seq = cfg.opt_start_seq
+            } else if cfg.deliver_policy == "new" {
+                cons.next_seq = st.next_seq
+            }
+            st.consumers.set(cname, cons)
+
+            // Pre-compute initial pending messages for info response
+            let initial_msgs = this.collect_initial_consumer_msgs(st, cons)
+            let info = this.make_consumer_info(st, cons, initial_msgs.length)
+            msg.respond(json.encode(info)) _
+
+            // If push consumer, deliver initial matching messages asynchronously
+            if cfg.deliver_subject.length > 0 {
+                co this.push_initial_messages(st, cons, initial_msgs)
+            }
+            return
+        }
+
+        if rel.starts_with("CONSUMER.INFO.") {
+            let rest = rel.range(14, rel.length - 14)
+            let dot = rest.index_of('.') ! {
+                this.respond_err(msg, 400, 10003, "invalid consumer info subject")
+                return
+            }
+            let stream_name = rest.range(0, dot)
+            let cname = rest.range(dot + 1, rest.length - dot - 1)
+            let st = this.streams.get(stream_name) ! {
+                this.respond_err(msg, 404, 10059, "stream not found")
+                return
+            }
+            let cons = st.consumers.get(cname) ! {
+                this.respond_err(msg, 404, 10014, "consumer not found")
+                return
+            }
+            let pending = this.count_pull_pending(st, cons)
+            msg.respond(json.encode(this.make_consumer_info(st, cons, pending))) _
+            return
+        }
+
+        if rel.starts_with("CONSUMER.DELETE.") {
+            let rest = rel.range(16, rel.length - 16)
+            let dot = rest.index_of('.') ! {
+                this.respond_err(msg, 400, 10003, "invalid consumer delete subject")
+                return
+            }
+            let stream_name = rest.range(0, dot)
+            let cname = rest.range(dot + 1, rest.length - dot - 1)
+            let st = this.streams.get(stream_name) ! {
+                this.respond_err(msg, 404, 10059, "stream not found")
+                return
+            }
+            if !st.consumers.has(cname) {
+                this.respond_err(msg, 404, 10014, "consumer not found")
+                return
+            }
+            st.consumers.remove(cname)
+            msg.respond("{\"success\":true}") _
+            return
+        }
+
+        if rel.starts_with("CONSUMER.LIST.") {
+            let stream_name = rel.range(14, rel.length - 14)
+            let st = this.streams.get(stream_name) ! {
+                this.respond_err(msg, 404, 10059, "stream not found")
+                return
+            }
+            let list = Array[nats.ConsumerInfo]{}
+            each st.consumers as cons {
+                list.append(this.make_consumer_info(st, cons, this.count_pull_pending(st, cons)))
+            }
+            let out = ByteBuffer.new(256)
+            out.write("{\"total\":")
+            out.write_uint_ascii(list.length)
+            out.write(",\"offset\":0,\"limit\":1024,\"consumers\":")
+            out.write(json.encode(list))
+            out.write_byte('}')
+            msg.respond(out.into_string()) _
+            return
+        }
+
+        if rel.starts_with("CONSUMER.MSG.NEXT.") {
+            let rest = rel.range(18, rel.length - 18)
+            let dot = rest.index_of('.') ! return
+            let stream_name = rest.range(0, dot)
+            let cname = rest.range(dot + 1, rest.length - dot - 1)
+            let st = this.streams.get(stream_name) ! {
+                this.send_status(msg.reply, "409", "Stream Not Found")
+                return
+            }
+            let cons = st.consumers.get(cname) ! {
+                this.send_status(msg.reply, "409", "Consumer Deleted")
+                return
+            }
+            let batch: uint = 1
+            let no_wait = false
+            if msg.payload.length > 0 {
+                let doc = json.decode(msg.payload) ! null
+                if isset(doc) {
+                    if doc["batch"].is_number : batch = doc["batch"].int.to(uint)
+                    if doc["no_wait"].is_bool : no_wait = doc["no_wait"].bool
+                }
+            }
+            if this.inject_pull_heartbeat {
+                this.send_status(msg.reply, "100", "Idle Heartbeat")
+            }
+
+            let sent: uint = 0
+            while sent < batch {
+                let next_msg = this.pop_next_pull_msg(st, cons)
+                if !isset(next_msg) : break
+                let pending = this.count_pull_pending(st, cons)
+                this.deliver_js_msg(msg.reply, st, cons, next_msg, pending)
+                sent++
+            }
+            if sent == 0 && no_wait {
+                this.send_status(msg.reply, "404", "No Messages")
+            } else if sent < batch && no_wait {
+                this.send_status(msg.reply, "404", "No Messages")
+            }
+            return
+        }
+
+        this.respond_err(msg, 404, 10000, "unknown JetStream API subject: " + rel)
+    }
+
+    fn subscribe_stream(st: FakeJsStream) {
+        let old = st.sub
+        if isset(old) : old.unsubscribe() _
+        // Subscribe to first subject pattern (sufficient for test streams)
+        let first = st.config.subjects.get(0) ! return
+        let sub = this.client.subscribe(first) ! return
+        this.client.flush() _
+        st.sub = sub
+        co this.stream_ingest_loop(st, sub)
+    }
+
+    fn stream_ingest_loop(st: FakeJsStream, sub: nats.Subscription) {
+        while !this.stopped {
+            let msg = sub.next(0) ! return
+            this.handle_stream_publish(st, msg)
+        }
+    }
+
+    fn handle_stream_publish(st: FakeJsStream, msg: nats.Message) {
+        // Check expectations
+        let exp_stream = msg.header("Nats-Expected-Stream")
+        if isset(exp_stream) && exp_stream != st.config.name {
+            this.respond_err(msg, 400, 10060, "expected stream does not match")
+            return
+        }
+
+        let exp_last_id = msg.header("Nats-Expected-Last-Msg-Id")
+        if isset(exp_last_id) {
+            let last_id = ""
+            if st.msgs.length > 0 {
+                let last_m = st.msgs.get(st.msgs.length - 1) ! null
+                if isset(last_m) : last_id = last_m.msg_id
+            }
+            if last_id != exp_last_id {
+                this.respond_err(msg, 400, 10070, "wrong last msg ID")
+                return
+            }
+        }
+
+        let exp_last_seq_str = msg.header("Nats-Expected-Last-Sequence")
+        if isset(exp_last_seq_str) {
+            let expected = exp_last_seq_str.to_uint() ! 0
+            let actual: uint = 0
+            if st.msgs.length > 0 {
+                let last_m = st.msgs.get(st.msgs.length - 1) ! null
+                if isset(last_m) : actual = last_m.seq
+            }
+            if actual != expected {
+                this.respond_err(msg, 400, 10071, "wrong last sequence: %{actual}")
+                return
+            }
+        }
+
+        let exp_subj_seq_str = msg.header("Nats-Expected-Last-Subject-Sequence")
+        if isset(exp_subj_seq_str) {
+            let expected = exp_subj_seq_str.to_uint() ! 0
+            let actual: uint = 0
+            each st.msgs as m {
+                if m.subject == msg.subject : actual = m.seq
+            }
+            if actual != expected {
+                this.respond_err(msg, 400, 10071, "wrong last sequence: %{actual}")
+                return
+            }
+        }
+
+        // Check deduplication via Nats-Msg-Id
+        let msg_id = msg.header("Nats-Msg-Id") ?? ""
+        if msg_id.length > 0 {
+            let prev_seq = st.seen_msg_ids.get(msg_id) ! null
+            if isset(prev_seq) {
+                let ack = nats.PubAck {
+                    stream: st.config.name
+                    seq: prev_seq
+                    domain: this.domain
+                    duplicate: true
+                }
+                if msg.reply.length > 0 : msg.respond(json.encode(ack)) _
+                return
+            }
+        }
+
+        // Rollup support (Nats-Rollup: sub removes prior messages for same subject)
+        let rollup = msg.header("Nats-Rollup") ?? ""
+        if rollup == "sub" && st.config.allow_rollup_hdrs {
+            let kept = Array[FakeStoredMsg]{}
+            each st.msgs as m {
+                if m.subject != msg.subject : kept.append(m)
+            }
+            st.msgs = kept
+        }
+
+        let seq = st.next_seq++
+        let hdr_raw = build_raw_headers(msg.all_headers)
+        let stored = FakeStoredMsg {
+            subject: msg.subject
+            seq: seq
+            payload: msg.payload
+            hdr_raw: hdr_raw
+            headers: msg.headers
+            msg_id: msg_id
+            timestamp_ns: time.unix_ns()
+        }
+        st.msgs.append(stored)
+        if msg_id.length > 0 : st.seen_msg_ids.set(msg_id, seq)
+
+        // Enforce max_msgs_per_subject
+        if st.config.max_msgs_per_subject > 0 {
+            let cap = st.config.max_msgs_per_subject.to(uint)
+            let count: uint = 0
+            each st.msgs as m {
+                if m.subject == msg.subject : count++
+            }
+            while count > cap {
+                let idx: uint = 0
+                while idx < st.msgs.length {
+                    let m = st.msgs.get(idx) ! break
+                    if m.subject == msg.subject {
+                        st.msgs.remove(idx)
+                        count--
+                        break
+                    }
+                    idx++
+                }
+            }
+        }
+
+        if msg.reply.length > 0 {
+            let ack = nats.PubAck {
+                stream: st.config.name
+                seq: seq
+                domain: this.domain
+                duplicate: false
+            }
+            msg.respond(json.encode(ack)) _
+        }
+
+        // Push to any matching push consumers
+        each st.consumers as cons {
+            if cons.config.deliver_subject.length == 0 : continue
+            if cons.config.filter_subject.length > 0 && !nats.match_subject(cons.config.filter_subject, stored.subject) : continue
+            if stored.seq < cons.next_seq : continue
+            cons.next_seq = stored.seq + 1
+            this.deliver_js_msg(cons.config.deliver_subject, st, cons, stored, 0)
+        }
+    }
+
+    fn collect_initial_consumer_msgs(st: FakeJsStream, cons: FakeJsConsumer) Array[FakeStoredMsg] {
+        let out = Array[FakeStoredMsg]{}
+        let policy = cons.config.deliver_policy
+        if policy == "new" : return out
+
+        if policy == "last_per_subject" {
+            let latest_map = Map[FakeStoredMsg]{}
+            let order = Array[String]{}
+            each st.msgs as m {
+                if cons.config.filter_subject.length > 0 && !nats.match_subject(cons.config.filter_subject, m.subject) : continue
+                if !latest_map.has(m.subject) : order.append(m.subject)
+                latest_map.set(m.subject, m)
+            }
+            each order as subj {
+                let m = latest_map.get(subj) ! continue
+                out.append(m)
+            }
+            return out
+        }
+
+        if policy == "last" {
+            let last: ?FakeStoredMsg = null
+            each st.msgs as m {
+                if cons.config.filter_subject.length > 0 && !nats.match_subject(cons.config.filter_subject, m.subject) : continue
+                last = m
+            }
+            if isset(last) : out.append(last)
+            return out
+        }
+
+        each st.msgs as m {
+            if m.seq < cons.next_seq : continue
+            if cons.config.filter_subject.length > 0 && !nats.match_subject(cons.config.filter_subject, m.subject) : continue
+            out.append(m)
+        }
+        return out
+    }
+
+    fn push_initial_messages(st: FakeJsStream, cons: FakeJsConsumer, msgs: Array[FakeStoredMsg]) {
+        if this.inject_push_heartbeat {
+            this.send_status(cons.config.deliver_subject, "100", "Idle Heartbeat")
+        }
+        let total = msgs.length
+        each msgs as m, idx {
+            let pending = total - idx - 1
+            if m.seq >= cons.next_seq : cons.next_seq = m.seq + 1
+            this.deliver_js_msg(cons.config.deliver_subject, st, cons, m, pending)
+        }
+    }
+
+    fn pop_next_pull_msg(st: FakeJsStream, cons: FakeJsConsumer) ?FakeStoredMsg {
+        let redeliv = cons.redeliver_queue.pop_front() ! null
+        if isset(redeliv) : return redeliv
+
+        each st.msgs as m {
+            if m.seq < cons.next_seq : continue
+            if cons.config.filter_subject.length > 0 && !nats.match_subject(cons.config.filter_subject, m.subject) : continue
+            cons.next_seq = m.seq + 1
+            return m
+        }
+        return null
+    }
+
+    fn count_pull_pending(st: FakeJsStream, cons: FakeJsConsumer) uint {
+        let count = cons.redeliver_queue.length
+        each st.msgs as m {
+            if m.seq < cons.next_seq : continue
+            if cons.config.filter_subject.length > 0 && !nats.match_subject(cons.config.filter_subject, m.subject) : continue
+            count++
+        }
+        return count
+    }
+
+    fn deliver_js_msg(target_subject: String, st: FakeJsStream, cons: FakeJsConsumer, stored: FakeStoredMsg, pending: uint) {
+        let prev_deliv = cons.delivery_counts.get(stored.seq) ! 0
+        let num_deliv = prev_deliv + 1
+        cons.delivery_counts.set(stored.seq, num_deliv)
+        cons.delivered_count++
+
+        let ack_reply = ""
+        if this.domain.length > 0 {
+            ack_reply = "$JS.ACK." + this.domain + ".acc1." + st.config.name + "." + cons.name + "." +
+                num_deliv + "." + stored.seq + "." + cons.delivered_count + "." + stored.timestamp_ns + "." + pending + ".tok"
+        } else {
+            ack_reply = "$JS.ACK." + st.config.name + "." + cons.name + "." +
+                num_deliv + "." + stored.seq + "." + cons.delivered_count + "." + stored.timestamp_ns + "." + pending
+        }
+
+        let payload = cons.config.headers_only ? "" : stored.payload
+        this.srv.deliver_routed(target_subject, stored.subject, ack_reply, stored.hdr_raw, payload)
+    }
+
+    fn send_status(reply: String, code: String, desc: String) {
+        if reply.length == 0 : return
+        let hdr = "NATS/1.0 " + code + " " + desc + "\r\n\r\n"
+        this.srv.deliver_routed(reply, reply, "", hdr, "")
+    }
+
+    fn respond_err(msg: nats.Message, code: uint, err_code: uint, desc: String) {
+        if msg.reply.length == 0 : return
+        let body = "{\"error\":{\"code\":" + code + ",\"err_code\":" + err_code + ",\"description\":" + json.encode(desc) + "}}"
+        msg.respond(body) _
+    }
+
+    fn make_stream_info(st: FakeJsStream) nats.StreamInfo {
+        let total_bytes: uint = 0
+        let first_seq: uint = 0
+        let last_seq: uint = 0
+        let subjects_seen = Map[bool]{}
+        each st.msgs as m {
+            total_bytes += m.payload.length
+            if first_seq == 0 : first_seq = m.seq
+            last_seq = m.seq
+            subjects_seen.set(m.subject, true)
+        }
+        return nats.StreamInfo {
+            config: st.config
+            created: "2026-03-15T10:00:00Z"
+            state: nats.StreamState {
+                messages: st.msgs.length
+                bytes: total_bytes
+                first_seq: first_seq
+                last_seq: last_seq
+                consumer_count: st.consumers.length
+                num_subjects: subjects_seen.length
+            }
+        }
+    }
+
+    fn make_consumer_info(st: FakeJsStream, cons: FakeJsConsumer, pending: uint) nats.ConsumerInfo {
+        return nats.ConsumerInfo {
+            stream_name: st.config.name
+            name: cons.name
+            created: "2026-03-15T10:00:00Z"
+            config: cons.config
+            num_pending: pending
+        }
+    }
+}
+
+fn stream_matches_subject(st: FakeJsStream, filter: String) bool {
+    each st.config.subjects as pat {
+        if pat == filter : return true
+        if nats.match_subject(pat, filter) : return true
+        if nats.match_subject(filter, pat) : return true
+    }
+    return false
+}
+
+fn build_raw_headers(all_headers: Map[Array[String]]) String {
+    if all_headers.length == 0 : return ""
+    let buf = ByteBuffer.new(128)
+    buf.write("NATS/1.0\r\n")
+    each all_headers as vals, key {
+        each vals as val {
+            buf.write(key)
+            buf.write(": ")
+            buf.write(val)
+            buf.write("\r\n")
+        }
+    }
+    buf.write("\r\n")
+    return buf.into_string()
+}

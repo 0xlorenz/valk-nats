@@ -36,6 +36,16 @@
         return Array[String]{}
     }
 
+    /// Returns true if this is a 503 No Responders status message.
+    + fn is_no_responders() bool {
+        return this.status == "503"
+    }
+
+    /// Returns true if this is a 100 Idle Heartbeat status message.
+    + fn is_idle_heartbeat() bool {
+        return this.status == "100"
+    }
+
     /// Publishes `payload` (and optional `headers`) back to `this.reply`.
     ///
     /// Throws `invalid_subject` when the message has no reply subject, or `closed` if the

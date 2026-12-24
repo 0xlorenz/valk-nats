@@ -387,6 +387,25 @@ class FakeServer {
         this.send_raw_to_all(this.info_line())
     }
 
+    fn send_info_update() {
+        this.send_raw_to_all(this.info_line())
+    }
+
+    // Delivers a message to subscribers matching `route_subject`, setting MSG/HMSG subject to `msg_subject`
+    // (mirrors how real NATS JetStream delivers stream messages on deliver_subject/pull inbox).
+    fn deliver_routed(route_subject: String, msg_subject: String, reply: String, hdr_raw: String, payload: String) {
+        let clients_snapshot = this.clients.clone()
+        each clients_snapshot as client {
+            if client.closed : continue
+            let subs_snapshot = client.subs.clone()
+            each subs_snapshot as sub {
+                if nats.match_subject(sub.subject, route_subject) {
+                    this.deliver_to(client, sub, msg_subject, reply, hdr_raw, payload)
+                }
+            }
+        }
+    }
+
     fn disconnect_all() {
         let snapshot = this.clients.clone()
         each snapshot as c : c.close()
