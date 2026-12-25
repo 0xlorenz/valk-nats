@@ -14,7 +14,7 @@ vman install github.com/0xlorenz/valk-nats
 
 ## Quick start
 
-```rust
+```v
 use nats
 
 fn main() {
@@ -51,7 +51,7 @@ fn serve(sub: nats.Subscription) {
 
 JetStream streams, pull consumers, and Key-Value buckets work out of the box:
 
-```rust
+```v
 let js = client.jetstream()
 let _ = js.create_stream(nats.StreamConfig { name: "ORDERS", subjects: .{ "orders.*" } }) ! panic(E.message)
 let ack = js.publish("orders.new", "{\"id\":1}", nats.JsPublishOptions { msg_id: "order-1" }) ! panic(E.message)
@@ -85,7 +85,7 @@ let _ = kv.update("theme", "light", rev) ! panic(E.message) // compare-and-swap
 | Consume messages | `sub.next(timeout_ms)` | `sub.next_batch(reusable_msgs, max, timeout_ms)` |
 | KV writes | `kv.put(key, val)` | `kv.put_bytes(key, local &[u8])` |
 
-```rust
+```v
 let batch = nats.Batch.new(4096)
 let payload = ByteBuffer.new(64)
 let i: uint = 0
@@ -114,7 +114,7 @@ while received < 100 {
 
 Connect with a URL (or comma-separated cluster URLs), or pass a `nats.Config` for full control over auth, TLS, reconnects, keepalives, limits, and lifecycle callbacks (`on_disconnect`, `on_reconnect`, `on_discovered_servers`, `on_error`, `on_lame_duck`, `on_closed`):
 
-```rust
+```v
 let client = nats.Client.connect_with(nats.Config {
     servers: .{ "tls://nats-1.example.com:4222", "tls://nats-2.example.com:4222" }
     name: "order-service"
